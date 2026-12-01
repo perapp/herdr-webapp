@@ -272,7 +272,9 @@ while True:
         child = self.launch()
         self.wait_ready()
         control = self.events.with_suffix('.control').read_text()
-        self.assertEqual(self.control('update', expectedVersion='9.9.9')['status'], 'failed')
+        # An automatic check may be in flight and answers with its own status first;
+        # once idle, a stale selection must be refused.
+        eventually(lambda: self.control('update', expectedVersion='9.9.9')['status'] == 'failed')
         self.publish('1.1.0')
         self.wait_ready('1.1.0')
         self.assertEqual(self.events.with_suffix('.control').read_text(), control)
