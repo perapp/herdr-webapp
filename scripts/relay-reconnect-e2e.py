@@ -86,6 +86,10 @@ def scenario(f, browser, name, state, connector, **context_options):
         check(f'{name}: pairs and shows a connected navigation button',
               wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 60))
         check(f'{name}: terminal accepts input', shell(page, 'echo $((4000+321))', '4321'))
+        # The phone drawer repeats the state in words; desktop has no drawer.
+        drawer = "document.querySelector('.drawer-link')"
+        has_drawer = page.evaluate(f'!!{drawer}')
+        check(f'{name}: drawer heading says Connected', not has_drawer or page.evaluate(f"{drawer}.textContent==='Connected' && {drawer}.dataset.link==='connected'"))
 
         # Short interruption: the connector restarts well inside the grace period.
         page.evaluate(OBSERVE)
@@ -94,6 +98,7 @@ def scenario(f, browser, name, state, connector, **context_options):
               wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='reconnecting'", 30))
         frozen = page.evaluate("!!document.querySelector('.xterm') && !document.querySelector('[data-testid=connection-workspace]')")
         check(f'{name}: workspace and terminal stay on screen while reconnecting', frozen)
+        check(f'{name}: drawer heading says Reconnecting', not has_drawer or page.evaluate(f"{drawer}.textContent==='Reconnecting…' && {drawer}.dataset.link==='reconnecting'"))
         connector = f.start_connector(state)
         check(f'{name}: reconnects by itself',
               wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 60))

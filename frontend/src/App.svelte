@@ -97,6 +97,9 @@
   const activePane = $derived(tab ? resolvePane(tab.root, view.focused[tabKey] || '', view.stacks, selected?.document.on ?? null) : undefined);
   const focused = $derived(activePane?.id || '');
   const activeTerminal = $derived(snapshot.terminals.find(terminal => terminalAddress(terminal) === (selected && typeof activePane?.content?.terminal === 'string' ? qualify(activePane.content.terminal, selected.document.on) : '')));
+  // Same program glyphs as the agents list and pane headers, from the shipped catalog.
+  const paneTerminal = (pane: LayoutNode, on: string | null) => typeof pane.content?.terminal === 'string'
+    ? snapshot.terminals.find(terminal => terminalAddress(terminal) === qualify(pane.content!.terminal as string, on)) : undefined;
   const zoomed = $derived(tab && view.zoomed[tabKey] ? findNode(tab.root, view.zoomed[tabKey]) : undefined);
   const ready = $derived(snapshot.connected && snapshot.metadataReady !== false && streamLive);
   // Shown on the navigation button, so a reconnect never replaces the workspace.
@@ -523,7 +526,10 @@
           href={channelPath('/')}
           aria-label="Herdr-webapp — Connections"
           title="Connections"
-          onclick={event => { if (onConnections && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); closeNavigation(); onConnections(); } }}>Herdr-webapp</a><button
+          onclick={event => { if (onConnections && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); closeNavigation(); onConnections(); } }}>Herdr-webapp</a><span
+          class="drawer-link"
+          data-link={link}
+          role="status">{link === 'connected' ? 'Connected' : 'Reconnecting…'}</span><button
           class="quiet"
           aria-label="Close navigation"
           onclick={closeNavigation}>×</button></header>
@@ -682,7 +688,7 @@
                             class:selected={spaceKey === key && tab?.id === item.id && focused === pane.id}
                             aria-current={spaceKey === key && tab?.id === item.id && focused === pane.id ? 'page' : undefined}
                             use:longPress={() => paneMenu(document, space, item, pane, paneTitle(pane, document.on, snapshot.terminals, n))}
-                            onclick={() => choosePane(document, space, item, pane)}><span class="pane-number">{n + 1}</span><span>{paneTitle(pane, document.on, snapshot.terminals, n)}</span></button>
+                            onclick={() => choosePane(document, space, item, pane)}><span class="pane-number">{n + 1}</span><ProgramIcon program={terminalProgram(paneTerminal(pane, document.on))} /><span>{paneTitle(pane, document.on, snapshot.terminals, n)}</span></button>
                         {:else}<span class="rail-empty">No visible panes</span>{/each}
                         <!-- After the pane rows, so tests and styles can keep counting them as siblings. -->
                         {#each visiblePanes(item.root) as pane, n (pane.id || n)}
