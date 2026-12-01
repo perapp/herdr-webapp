@@ -101,22 +101,63 @@ pub async fn handle(
     }
     let mut terminal = None;
     if plan.creates_terminal {
-        let cwd = body
-            .folder
-            .as_deref()
-            .or_else(|| {
-                spaces(&doc)
-                    .iter()
-                    .find(|s| s["id"].as_str() == body.space.as_deref())
-                    .and_then(|s| s["folder"].as_str())
-            })
-            .unwrap_or("");
+        // Herdr's "follow": a new tab, pane or split starts where the pane it
+        // comes from is now, not where the space was made. An explicit folder wins.
+        let follow = body.folder.is_none();
+        let mut cwd = match &body.folder {
+            Some(folder) => folder.clone(),
+            None => {
+                let live = match follow_terminal(&doc, &body) {
+                    Some(t) => {
+                        let address = match &body.on {
+                            Some(machine) => format!("{machine}/{t}"),
+                            None => t,
+                        };
+                        // A pane whose program is gone simply has nowhere to follow.
+                        app.core
+                            .call("terminal.get", json!({"terminal":address}))
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                v.pointer("/foreground/cwd")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                    }
+                    None => None,
+                };
+                live.unwrap_or_else(|| {
+                    spaces(&doc)
+                        .iter()
+                        .find(|s| s["id"].as_str() == body.space.as_deref())
+                        .and_then(|s| s["folder"].as_str())
+                        .unwrap_or("")
+                        .to_owned()
+                })
+            }
+        };
         // No grouping labels here! Desktop reconcile adopts labeled orphans and
         // can create a conflicting unnamed tab before our CAS reaches core.
-        let run = app.core.call("terminal.run", json!({
-            "on":body.on,"cwd":cwd,"no_parent":true,"no_notify":true,"keep":true,
-            "env":{"TERM":"xterm-256color","TERM_PROGRAM":"herdr-webapp","COLORTERM":"truecolor"}
-        })).await.map_err(|e| error(StatusCode::BAD_GATEWAY, format!("terminal.run failed; outcome may be unknown. No automatic retry or cleanup: {e}")))?;
+        let start = |cwd: &str| {
+            json!({
+                "on":body.on,"cwd":cwd,"no_parent":true,"no_notify":true,"keep":true,
+                "env":{"TERM":"xterm-256color","TERM_PROGRAM":"herdr-webapp","COLORTERM":"truecolor"}
+            })
+        };
+        let mut run = app.core.call("terminal.run", start(&cwd)).await;
+        // Like desktop: an inherited folder that no longer exists gets one retry in
+        // the machine's home. A holder timeout may still have made a terminal.
+        if let Err(e) = &run
+            && follow
+            && !cwd.is_empty()
+            && error_kind(e).as_deref() == Some("spawn_failed")
+            && !format!("{e:#}").contains("the holder did not answer")
+        {
+            cwd.clear();
+            run = app.core.call("terminal.run", start(&cwd)).await;
+        }
+        let run = run.map_err(|e| error(StatusCode::BAD_GATEWAY, format!("terminal.run failed; outcome may be unknown. No automatic retry or cleanup: {e}")))?;
         let address = run["address"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| error(StatusCode::BAD_GATEWAY,"terminal.run returned no address; a terminal may be orphaned. Refresh terminals; no automatic cleanup"))?.to_owned();
         let local = local_terminal(&address, body.on.as_deref()).map_err(|e| {
             error(
@@ -310,6 +351,39 @@ fn local_terminal(address: &str, on: Option<&str>) -> Result<String, ApiError> {
         ));
     }
     Ok(local.to_owned())
+}
+/// The terminal a new tab, pane or split follows: the pane the client names
+/// (the one being split, or the viewer's focused pane) when it is a terminal
+/// inside the target, else the target's first terminal.
+fn follow_terminal(doc: &Value, r: &Request) -> Option<String> {
+    if !matches!(r.action.as_str(), "new-tab" | "new-pane" | "split") {
+        return None;
+    }
+    let space = spaces(doc)
+        .iter()
+        .find(|s| s["id"].as_str() == r.space.as_deref())?;
+    let roots: Vec<&Value> = space
+        .get("tabs")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|t| r.action == "new-tab" || t["id"].as_str() == r.tab.as_deref())
+        .filter_map(|t| t.get("root"))
+        .collect();
+    let named = r.pane.as_deref().and_then(|pane| {
+        roots
+            .iter()
+            .find_map(|root| find_node(root, pane))
+            .and_then(|n| n.pointer("/content/terminal"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    named.or_else(|| {
+        let mut all = Vec::new();
+        for root in roots {
+            collect_terminals(root, &mut all);
+        }
+        all.into_iter().next()
+    })
 }
 fn spaces(doc: &Value) -> &[Value] {
     doc.get("spaces")
@@ -1482,6 +1556,34 @@ mod tests {
         assert_eq!(reply["closed"], json!({"tab":false,"space":false}));
         server.await.unwrap();
     }
+    #[test]
+    fn new_terminals_follow_the_target_not_the_viewer() {
+        let mut d = doc();
+        d["spaces"][0]["tabs"].as_array_mut().unwrap().push(
+            json!({"id":"u","name":"","root":{"id":"u","type":"row","children":[
+            {"id":"a","type":"block","content":{"terminal":"t2"}},
+            {"id":"b","type":"block","content":{"terminal":"t3"}}]}}),
+        );
+        let follow = |action: &str, tab: &str, pane: Option<&str>| {
+            let r: Request = serde_json::from_value(
+                json!({"action":action,"on":null,"space":"s","tab":tab,"pane":pane,"version":4}),
+            )
+            .unwrap();
+            follow_terminal(&d, &r)
+        };
+        // The pane being split, or the viewer's focused pane in the target tab.
+        assert_eq!(follow("split", "u", Some("b")).as_deref(), Some("t3"));
+        assert_eq!(follow("new-pane", "u", Some("b")).as_deref(), Some("t3"));
+        // A pane from another tab, a mod pane or no pane: the tab's first terminal.
+        assert_eq!(follow("new-pane", "u", Some("p")).as_deref(), Some("t2"));
+        assert_eq!(follow("new-pane", "t", Some("q")).as_deref(), Some("t1"));
+        assert_eq!(follow("new-pane", "u", None).as_deref(), Some("t2"));
+        // A new tab may follow any pane of its space, else the space's first terminal.
+        assert_eq!(follow("new-tab", "u", Some("b")).as_deref(), Some("t3"));
+        assert_eq!(follow("new-tab", "t", None).as_deref(), Some("t1"));
+        assert_eq!(follow("new-space", "t", Some("b")), None);
+        assert_eq!(follow("rename-tab", "t", Some("b")), None);
+    }
     #[tokio::test]
     async fn cas_conflict_leaves_terminal_unlabeled_and_alive() {
         use tokio::{
@@ -1494,7 +1596,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let (io, _) = listener.accept().await.unwrap();
             let mut io = BufReader::new(io);
-            for method in ["hello", "doc.get", "terminal.run", "doc.set"] {
+            for method in [
+                "hello",
+                "doc.get",
+                "terminal.get",
+                "terminal.run",
+                "doc.set",
+            ] {
                 let mut line = String::new();
                 io.read_line(&mut line).await.unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
@@ -1502,7 +1610,13 @@ mod tests {
                 let result = match method {
                     "hello" => json!({"generation":1}),
                     "doc.get" => json!({"version":4,"value":doc()}),
+                    "terminal.get" => {
+                        assert_eq!(req["params"]["terminal"], "t1");
+                        json!({"address":"t1","cwd":"/launch","foreground":{"cwd":"/live"}})
+                    }
                     "terminal.run" => {
+                        // Follows the named pane's live folder, not the space's.
+                        assert_eq!(req["params"]["cwd"], "/live");
                         assert_eq!(req["params"]["keep"], true);
                         assert_eq!(req["params"]["no_parent"], true);
                         assert!(req["params"].get("labels").is_none());

@@ -202,11 +202,17 @@
   async function topologySaved(result: unknown) {
     await refresh(); selectCreated(view, result);
   }
+  /** The pane a new tab or pane starts beside: this browser's focused pane in
+   * the target tab, or in the tab it last showed for the target space. */
+  function followPane(document: SharedDocument, space: SharedSpace, item?: SharedTab): string | undefined {
+    const target = item ?? (space.tabs.find(t => t.id === view.tabs[viewKey(document.on, space.id)]) || space.tabs[0]);
+    return target ? resolvePane(target.root, view.focused[viewKey(document.on, space.id, target.id)] || '', view.stacks, document.on)?.id : undefined;
+  }
   function treeAction(action: Action, document: SharedDocument, space?: SharedSpace, item?: SharedTab, pane?: LayoutNode) {
     if (!ready || treeBusy || document.error) return;
     closeNavigation();
     modal = { action, document, machine: machineName(document.on, snapshot.machines, snapshot.documents.indexOf(document), snapshot.core),
-      space: space?.id, tab: action === 'close-space' ? undefined : item?.id, pane: action === 'split' || action === 'close-pane' ? pane?.id : undefined,
+      space: space?.id, tab: action === 'close-space' ? undefined : item?.id, pane: action === 'split' || action === 'close-pane' ? pane?.id : action === 'new-tab' && space ? followPane(document, space) : undefined,
       impact: space && action.startsWith('close-') ? closeImpact(space, action === 'close-space' ? undefined : item?.id, action === 'close-pane' ? pane?.id : undefined) : undefined,
       initialName: action === 'rename-space' ? space?.name : action === 'rename-tab' ? item?.name : '' };
   }
@@ -277,7 +283,7 @@
     if (!ready || treeBusy || document.error) return;
     treeBusy = true; treeError = '';
     try {
-      const result = await request('/api/topology', {action:'new-pane',on:document.on,version:document.version,space:space.id,tab:item.id});
+      const result = await request('/api/topology', {action:'new-pane',on:document.on,version:document.version,space:space.id,tab:item.id,pane:followPane(document, space, item)});
       await topologySaved(result); closeNavigation();
     } catch (e) { treeError = `${errorMessage(e)} Refresh the layout before retrying if it changed elsewhere.`; }
     finally { treeBusy = false; }
@@ -297,7 +303,7 @@
       action, document, machine: machineName(document.on, snapshot.machines, snapshot.documents.indexOf(document), snapshot.core),
       space: action !== 'new-space' ? selected?.space.id : undefined,
       tab: action === 'rename-tab' || action === 'split' || action === 'close-tab' || action === 'close-pane' ? tab?.id : undefined,
-      pane: action === 'split' || action === 'close-pane' ? pane?.id : undefined,
+      pane: action === 'split' || action === 'close-pane' || action === 'new-tab' ? pane?.id : undefined,
       impact: selected && action.startsWith('close-') ? closeImpact(selected.space, action === 'close-space' ? undefined : tab?.id, action === 'close-pane' ? pane?.id : undefined) : undefined,
       initialName: action === 'rename-space' ? selected?.space.name : action === 'rename-tab' ? tab?.name : '',
     };

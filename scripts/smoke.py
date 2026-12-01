@@ -193,6 +193,18 @@ async def main(binary: Path, keep: bool, hold: bool):
                 assert new_tab.status_code == 200, new_tab.text
                 target = new_tab.json()
                 before = target["value"]["spaces"][0]["tabs"][-1]["root"]["children"]
+                # Follow: a new pane starts where its tab's pane is now, not where the space was made.
+                machine = "b" if item["on"] else "a"
+                moved = root / f"follow-{machine}"
+                moved.mkdir(exist_ok=True)
+                source = target["terminal"].split("/")[-1]
+                def live(terminal):
+                    return (rpc(machine, "terminal.get", {"terminal": terminal}).get("foreground") or {}).get("cwd")
+                rpc(machine, "terminal.send", {"terminal": source, "text": f"cd {shlex.quote(str(moved))}"})
+                deadline = time.monotonic() + 15
+                while live(source) != str(moved.resolve()):
+                    assert time.monotonic() < deadline, f"shell never reached {moved}: {live(source)}"
+                    await asyncio.sleep(0.1)
                 payload = {"action":"new-pane","on":item["on"],"version":target["version"],"space":item["space"],"tab":target["tab"]}
                 added = await client.post("/api/topology", json=payload)
                 assert added.status_code == 200, added.text
@@ -201,9 +213,10 @@ async def main(binary: Path, keep: bool, hold: bool):
                 assert children[:-1] == before
                 assert children[-1]["id"] == result["pane"]
                 assert children[-1]["content"]["terminal"] == result["terminal"].split("/")[-1]
+                assert rpc(machine, "terminal.get", {"terminal": result["terminal"].split("/")[-1]})["cwd"] == str(moved.resolve()), "new pane must follow its tab's live folder"
                 assert result["value"]["extension"]["preserve"] is True
                 assert (await client.post("/api/topology", json=payload)).status_code == 409
-            print("PASS local/federated new-pane creation, existing-node preservation and stale creation rejection")
+            print("PASS local/federated new-pane creation following the live folder, existing-node preservation and stale creation rejection")
             # Catalog transport is native per-machine doc RPC, never local sidecar fallback.
             # Synthetic Pi status binds test catalogs to these disposable shell processes;
             # a separate real-Pi browser acceptance checks the actual extension publisher.
