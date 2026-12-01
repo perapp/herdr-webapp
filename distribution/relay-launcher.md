@@ -146,11 +146,10 @@ Stopping the launcher reaps its child, but keeps pairing state and verified cach
 Deleting cache does not delete state. Explicitly deleting state forgets pairing.
 The origin is never a secret URL: origins with credentials/query/path are rejected.
 
-Manifest checks default to **30 seconds**, with **check-only** behavior: a newer
-connector is offered but not installed without an intentional update request.
-`--auto-update` explicitly opts into the older automatic-apply behavior (connector
-only, never Core). A fresh launcher invocation still selects the latest compatible
-release as before. Downloads and `--version` probes happen while
+Manifest checks default to **30 seconds**, and a newer connector installs itself:
+the latest release on stable, the latest main commit on main (connector only,
+never Core). There is no option to turn this off. A fresh launcher invocation
+still selects the latest compatible release as before. Downloads and `--version` probes happen while
 the old connector remains running. Newer compatible versions only; a readiness
 failure stops that exact child and restarts the previous verified version using
 the same state. A failed version is suppressed for the supervisor's lifetime;

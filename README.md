@@ -25,8 +25,8 @@ curl -fsSL https://herdr-webapp.perapp.dev/main/run | sh
 Stable and main keep separate pairings and client state. GitHub Actions builds
 main for GNU/Linux x86-64/ARM64 and Apple Silicon macOS; the server checks for
 complete verified builds every five minutes. The launcher checks for updates
-every 30 seconds; install them explicitly in Settings → Version. Automatic
-connector installation requires the launcher’s optional `--auto-update` flag.
+every 30 seconds and installs them by itself: the latest release on stable, the
+latest main commit on main.
 
 Main Linux builds require glibc 2.35+ (x86-64) or 2.39+ (ARM64). See the
 [usage guide](docs/usage.md#use-the-main-branch) for details and source builds.

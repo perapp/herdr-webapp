@@ -79,7 +79,7 @@
         {/if}
       </article>
     {/each}
-    <p class="policy">Core checks are manual, with compatible updates only. Core never updates automatically.{#if peerMode} The launcher checks its connector channel every 30 seconds; automatic installation requires its explicit opt-in.{/if}</p>
+    <p class="policy">Core checks are manual, with compatible updates only. Core never updates automatically.{#if peerMode} The launcher checks its connector channel every 30 seconds and installs updates by itself.{/if}</p>
   {:else if !issue}<p role="status">Loading update controls…</p>{/if}
   {#if issue}<button disabled={pending} onclick={() => void perform()}>{unavailable ? 'Retry update controls' : 'Retry'}</button>{/if}
 </div>

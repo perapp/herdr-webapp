@@ -778,11 +778,12 @@ class Supervisor:
                 if time.monotonic() >= next_poll:
                     self.control.request({'schemaVersion': 1, 'action': 'check'})
                     next_poll = time.monotonic() + self.args.poll_interval
-                if getattr(self.args, 'auto_update', False):
-                    with self.control.lock:
-                        update = dict(self.control.candidate) if self.control.candidate and not self.control.busy else None
-                    if update and release_identity(update) not in self.failed:
-                        self.control.request(dict(schemaVersion=1, action='update', expectedVersion=update['version'], expectedRevision=update.get('revision')))
+                # Updates install themselves: the latest release on stable, the latest
+                # main commit on main. A build that failed to start is not retried.
+                with self.control.lock:
+                    update = dict(self.control.candidate) if self.control.candidate and not self.control.busy else None
+                if update and release_identity(update) not in self.failed:
+                    self.control.request(dict(schemaVersion=1, action='update', expectedVersion=update['version'], expectedRevision=update.get('revision')))
                 with self.control.lock:
                     pending = self.control.pending
                     self.control.pending = None
@@ -829,7 +830,6 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--relay-url', required=True)
     p.add_argument('--no-install-core', action='store_true', help='never install/start local Core; use configured endpoint')
-    p.add_argument('--auto-update', action='store_true', help='opt in to automatic connector updates (never Core)')
     p.add_argument('--core-socket', help='explicit Core socket; skips local dependency setup')
     p.add_argument('--session', help='Core session name (HC_SESSION)')
     p.add_argument('--allow-http-loopback', action='store_true', help='development only')

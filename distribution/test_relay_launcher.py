@@ -216,11 +216,11 @@ while True:
         if revision:
             self.manifest.update(schemaVersion=2, channel='main', revision=revision)
 
-    def launch(self, auto_update=True):
+    def launch(self):
         child = subprocess.Popen([sys.executable, str(SCRIPT), '--relay-url', self.url,
                                   '--allow-http-loopback', '--cache-dir', str(self.root / 'cache'),
                                   '--state-dir', str(self.root / 'state'), '--poll-interval', '0.1',
-                                  '--ready-timeout', '0.3', '--network-timeout', '1', '--no-install-core'] + (['--auto-update'] if auto_update else []),
+                                  '--ready-timeout', '0.3', '--network-timeout', '1', '--no-install-core'],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.children.append(child)
         return child
@@ -262,33 +262,33 @@ while True:
             conn.sendall(json.dumps(dict(schemaVersion=1, action=action, **kwargs)).encode() + b'\n')
             return json.loads(conn.recv(16384))
 
-    def test_default_checks_only_then_intentional_update_reuses_socket(self):
-        child = self.launch(auto_update=False)
+    def test_auto_update_flag_is_gone(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), '--relay-url', self.url, '--auto-update'],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--auto-update', result.stderr)
+
+    def test_new_release_installs_itself_and_reuses_socket(self):
+        child = self.launch()
         self.wait_ready()
         control = self.events.with_suffix('.control').read_text()
-        self.publish('1.1.0')
-        eventually(lambda: self.control('status')['status'] == 'available')
-        self.assertNotIn('start 1.1.0', self.log())
         self.assertEqual(self.control('update', expectedVersion='9.9.9')['status'], 'failed')
-        self.assertEqual(self.control('update', expectedVersion='1.1.0')['status'], 'updating')
+        self.publish('1.1.0')
         self.wait_ready('1.1.0')
         self.assertEqual(self.events.with_suffix('.control').read_text(), control)
         self.assertEqual(self.control('status')['currentVersion'], '1.1.0')
         self.assertIsNone(child.poll())
 
-    def test_main_offers_revision_cas_and_reports_human_current_version(self):
+    def test_main_follows_latest_revision_and_reports_human_current_version(self):
         self.publish('1.0.0', revision='a' * 40)
         self.url += '/main'
-        self.launch(auto_update=False)
+        self.launch()
         self.wait_ready()
         data = self.control('status')
         self.assertEqual(data['currentVersion'], '260603140506+0200-aaaaaaa')
         self.assertEqual(data['currentRevision'], 'a' * 40)
+        # Same version, new commit: main follows the revision by itself.
         self.publish('1.0.0', revision='b' * 40)
-        eventually(lambda: self.control('status')['status'] == 'available')
-        self.assertEqual(self.control('status')['availableRevision'], 'b' * 40)
-        self.assertEqual(self.control('update', expectedVersion='1.0.0')['status'], 'failed')
-        self.assertEqual(self.control('update', expectedVersion='1.0.0', expectedRevision='b' * 40)['status'], 'updating')
         eventually(lambda: self.control('status')['currentRevision'] == 'b' * 40)
         self.assertEqual(self.control('status')['currentVersion'], '260603140506+0200-bbbbbbb')
 

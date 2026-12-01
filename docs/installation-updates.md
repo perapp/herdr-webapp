@@ -62,8 +62,8 @@ The popup separates these lifecycles:
   generation. Install delegates to official `hc update --json --version <checked>`;
   it never implements another binary replacement mechanism.
 
-Connector checks default to every **30 seconds**, but installation is **manual**.
-The launcher’s explicit `--auto-update` flag restores automatic connector upgrades.
+Connector checks default to every **30 seconds**, and the launcher installs what
+it finds: the latest release on stable, the latest main commit on main.
 Core checks are **manual only**. No frontend/connector upgrade automatically
 updates Core. Local webapp release checks retain their existing startup/hourly
 schedule; installation still requires confirmation.

@@ -166,7 +166,7 @@ fn translate_launcher(reply: LauncherReply) -> Result<Component, String> {
                 .is_some_and(|r| !r.is_empty()));
     Ok(Component { state: state.into(), current_version: Some(reply.current_version), available_version: reply.available_version,
         available_revision: reply.available_revision, identity, channel: Some(reply.channel), managed: Some("connector launcher".into()),
-        instruction: Some("The launcher checks every 30 seconds. Install is explicit unless its operator enabled --auto-update. Updating the connector never updates shared Core or the separately deployed frontend.".into()),
+        instruction: Some("The launcher checks every 30 seconds and installs updates by itself. Updating the connector never updates shared Core or the separately deployed frontend.".into()),
         error: (state == "error").then_some(reply.message).flatten(), can_check: !matches!(state,"checking"|"updating"), can_install })
 }
 pub fn routes() -> Router<Shared> {
@@ -219,7 +219,7 @@ async fn snapshot_with_connector(app: &Shared, connector: Option<Component>) -> 
         inner.candidate = None;
     }
     json!({"connector":connector,"core":inner.core,"computer":core_state["core"]["name"].as_str().map(|s| s.chars().take(128).collect::<String>()),
-        "policy":{"checks":"manual Core checks; connector launcher checks every 30 seconds","coreChecks":"manual","connectorCheckSeconds":30,"automaticCoreUpdate":false,
+        "policy":{"checks":"manual Core checks; connector launcher checks and installs every 30 seconds","coreChecks":"manual","connectorCheckSeconds":30,"automaticCoreUpdate":false,
         "frontend":"Hosted frontend updates are deployed by the server operator; this browser cannot replace the hosted service."}})
 }
 async fn status(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {

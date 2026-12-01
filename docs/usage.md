@@ -71,9 +71,9 @@ indefinite editor lock. `make smoke` includes an isolated Core regression provin
 that human-tagged drafts defer message delivery until an explicit Enter, while
 mis-tagged automatic bytes bypass that protection.
 
-The supervisor checks for compatible connector updates every 30 seconds. By
-default it only offers them: use Settings → Version → Connector → Update.
-`--auto-update` explicitly opts into automatic connector installation. Installation
+The supervisor checks for compatible connector updates every 30 seconds and
+installs them by itself: the latest release on stable, the latest main commit on
+main. Installation
 verifies size/SHA-256 and package/source identity, then performs a readiness-gated
 restart with rollback if startup fails. Laptop identity and pairings persist; Core and its terminals are
 never restarted. This is **not** zero-interruption updating or continuous
@@ -147,8 +147,7 @@ GitHub Actions builds and tests all three native platforms on main pushes.
 The hosted service checks the latest complete successful publication every five
 minutes, keeping the last usable main build serving during CI or download
 failures. Activation can briefly interrupt connections. The launcher verifies
-and offers the matching connector revision. Installation requires an explicit
-Update action unless its launcher was started with `--auto-update`.
+and installs the matching connector revision by itself.
 
 The main browser checks for a changed revision on reconnect and when returning
 to the foreground. A changed deployment shows **Update ready**; reload is an
