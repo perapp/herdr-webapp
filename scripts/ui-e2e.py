@@ -7,8 +7,8 @@
 
 Covers behaviour that unit tests without a DOM cannot see: the keyboard not
 resizing the terminal, frame-level scrolling, canvas text selection, image
-attach surviving the keyboard closing, the key row fitting a phone, row menus
-and Settings. Each of these regressed once while the rest of the gate passed.
+attach surviving the keyboard closing, the key row fitting a phone, row menus,
+Settings and public shared-pane links. Each of these regressed once while the rest of the gate passed.
 
 Starts `scripts/dev.py` (Vite + an isolated Core; never the user's Core) on
 free loopback ports and drives the system Chrome headlessly. Never prints the
@@ -26,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zlib
 
 from playwright.sync_api import sync_playwright
@@ -348,6 +350,106 @@ def desktop(browser, url):
     context.close()
 
 
+def fetch(url):
+    """An unauthenticated reader: no cookie, no token."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'Accept': '*/*'}), timeout=20) as response:
+            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read().decode()
+
+
+def sharing(browser, url):
+    """Share pane: live and snapshot links, QR, the public page, and stopping."""
+    context = browser.new_context(viewport={'width': 1280, 'height': 800})
+    context.grant_permissions(['clipboard-read', 'clipboard-write'])
+    page = context.new_page()
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)[:200]))
+    page.goto(url)
+    page.wait_for_selector('.terminal-host .xterm', timeout=30000)
+    page.wait_for_function("document.querySelector('.terminal-detail')===null", timeout=20000)
+    page.click('.terminal-host')
+    page.keyboard.type('clear; echo "SHARED-<$((6*7))>&"')
+    page.keyboard.press('Enter')
+    time.sleep(1.0)
+
+    def create(kind):
+        page.click('.workspace-menu summary')
+        page.click('.workspace-menu-items button:has-text("Share pane")')
+        page.wait_for_selector('[data-testid="create-share"]')
+        page.check(f'input[name="share-kind"][value="{kind}"]')
+        before = page.locator('[data-testid="share-link"]').count()
+        page.click('[data-testid="create-share"]')
+        page.wait_for_function(f"document.querySelectorAll('[data-testid=\"share-link\"]').length === {before + 1}", timeout=15000)
+        link = page.locator('[data-testid="open-share"]').last.get_attribute('href')
+        return link
+
+    live = create('live')
+    check('a created link is public, unguessable and copied', bool(re.fullmatch(r'http://127\.0\.0\.1:\d+/share/[A-Za-z0-9_-]{32}', live or ''))
+          and page.evaluate('navigator.clipboard.readText()') == live)
+    page.locator('[data-testid="share-qr"]').last.click()
+    page.wait_for_selector('.share-link figure svg path')
+    check('the link can be shown as a QR code', page.locator('.share-link figure svg').count() == 1)
+    page.click('[aria-label="Close sharing"]')
+    snapshot = create('snapshot')
+    check('live and snapshot links are listed for the pane', page.locator('[data-testid="share-link"]').count() == 2 and snapshot != live)
+    page.click('[aria-label="Close sharing"]')
+
+    status, headers, text = fetch(live + '?format=text')
+    check('an agent reads the pane as plain text without signing in', status == 200 and 'SHARED-<42>&' in text and headers.get('content-type', '').startswith('text/plain'), status)
+    status, headers, body = fetch(live)
+    policy = headers.get('content-security-policy', '')
+    check('the public page is escaped, sandboxed and never cached', status == 200 and 'SHARED-&lt;42&gt;&amp;' in body and 'SHARED-<42>' not in body
+          and 'sandbox allow-scripts' in policy and "default-src 'none'" in policy and headers.get('cache-control') == 'no-store', policy[:80])
+    check('a link grants nothing else', fetch(live.rsplit('/', 1)[0] + '/' + 'A' * 32)[0] == 404
+          and fetch(live.rsplit('/share/', 1)[0] + '/api/state')[0] == 401 and fetch(live.rsplit('/share/', 1)[0] + '/api/shares')[0] == 401)
+
+    # A second device: no cookies, no storage, only the link.
+    viewer_context = browser.new_context(viewport={'width': 900, 'height': 700})
+    viewer, frozen = viewer_context.new_page(), viewer_context.new_page()
+    viewer_errors = []
+    viewer.on('pageerror', lambda error: viewer_errors.append(str(error)[:200]))
+    viewer.on('console', lambda message: viewer_errors.append(message.text[:200]) if message.type in ('error', 'warning') and 'status of 404' not in message.text else None)
+    viewer.on('requestfailed', lambda request: viewer_errors.append('request failed: ' + (request.failure or '')[:120]))
+    viewer.goto(live)
+    frozen.goto(snapshot)
+    check('the page shows the pane and says it is live', 'SHARED-<42>&' in viewer.inner_text('#text') and viewer.inner_text('#kind') == 'Live')
+    check('the page cannot reach the application origin', viewer.evaluate("(() => { try { localStorage.length; return false } catch { return origin === 'null' } })()"))
+    page.click('.terminal-host')
+    page.keyboard.type('echo "LATER-$((40+2))"')
+    page.keyboard.press('Enter')
+    # The page's own policy forbids evaluated strings, so read it from outside.
+    def shows(locator, expected):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if expected in viewer.inner_text(locator):
+                return True
+            time.sleep(0.2)
+        return False
+
+    followed = shows('#text', 'LATER-42')
+    check('a live link follows the pane', followed, viewer_errors[:2])
+    frozen.reload()
+    check('a snapshot does not change', 'SHARED-<42>&' in frozen.inner_text('#text') and 'LATER-42' not in frozen.inner_text('#text') and frozen.inner_text('#kind') == 'Snapshot')
+    check('a reader cannot type into the pane', viewer.locator('input, textarea, [contenteditable]').count() == 0)
+
+    page.click('.workspace-menu summary')
+    page.click('.workspace-menu-items button:has-text("Share pane")')
+    page.wait_for_selector('[data-testid="stop-share"]')
+    page.locator('[data-testid="share-link"][data-live="true"] [data-testid="stop-share"]').click()
+    page.wait_for_function("document.querySelectorAll('[data-testid=\"share-link\"]').length === 1", timeout=10000)
+    check('stopping a link ends it at once, and only it', fetch(live)[0] == 404 and fetch(snapshot + '?format=json')[0] == 200)
+    stopped = shows('#kind', 'Stopped')
+    check('an open live page says the link was stopped', stopped)
+    page.locator('[data-testid="stop-share"]').click()
+    page.wait_for_function("document.querySelectorAll('[data-testid=\"share-link\"]').length === 0", timeout=10000)
+    check('no link is left', fetch(snapshot)[0] == 404)
+    check('no page errors (sharing)', not errors and not viewer_errors, (errors + viewer_errors)[:2])
+    viewer_context.close()
+    context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=PROJECT / 'target/release/herdr-webapp')
@@ -376,6 +478,7 @@ def main():
                     keyboard_and_scrolling(playwright, browser, url)
                     selection_attach_and_settings(playwright, browser, url, image)
                     desktop(browser, url)
+                    sharing(browser, url)
                 finally:
                     browser.close()
         finally:

@@ -9,6 +9,9 @@ Starts an isolated Core, relay and connector, pairs a phone-sized and a desktop
 browser, then interrupts the connector. A short interruption must keep the
 workspace on screen (paused, state shown on the navigation button) and resume
 terminal input by itself; a long one must return to the connection status page.
+The desktop browser also shares its pane: the public link is answered by the
+computer through the relay, is unavailable while the computer is away, and
+survives the connector restarting.
 
 Never uses the user's Core and never prints pairing links or tokens. Headless
 Chrome does not prove behaviour on a physical phone or across real networks.
@@ -20,6 +23,8 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 from playwright.sync_api import sync_playwright
 
@@ -78,6 +83,21 @@ def wait_for(page, expression, timeout):
     return False
 
 
+def public(url):
+    """An unauthenticated reader of a shared pane link: status and text."""
+    try:
+        with urllib.request.urlopen(url + '?format=text', timeout=30) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+def share_dialog(page):
+    page.click('.workspace-menu summary')
+    page.click('.workspace-menu-items button:has-text("Share pane")')
+    page.wait_for_selector('[data-testid="share-dialog"] [data-testid="create-share"]', timeout=15000)
+
+
 def scenario(f, browser, name, state, connector, **context_options):
     context = browser.new_context(**context_options)
     page = new_page(context)
@@ -86,6 +106,19 @@ def scenario(f, browser, name, state, connector, **context_options):
         check(f'{name}: pairs and shows a connected navigation button',
               wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 60))
         check(f'{name}: terminal accepts input', shell(page, 'echo $((4000+321))', '4321'))
+        link = None
+        if name == 'desktop':
+            share_dialog(page)
+            page.click('[data-testid="create-share"]')
+            page.wait_for_selector('[data-testid="open-share"]', timeout=15000)
+            link = page.get_attribute('[data-testid="open-share"]', 'href')
+            page.click('[aria-label="Close sharing"]')
+            machine = link.split('/share/')[1].split('/')[0] if '/share/' in link else ''
+            check('share: the link names the relay and this computer only', link.startswith(f.origin + '/share/') and len(machine) == 43 and len(link.rsplit('/', 1)[1]) == 32)
+            status, text = public(link)
+            check('share: anyone reaching the relay reads the pane through it', status == 200 and '4321' in text, status)
+            check('share: a wrong token and an unknown computer reveal nothing', public(link[:-1] + ('A' if link[-1] != 'A' else 'B'))[0] == 404
+                  and public(link.replace(machine, 'A' * 43))[0] == 503)
         # The phone drawer repeats the state in words; desktop has no drawer.
         drawer = "document.querySelector('.drawer-link')"
         has_drawer = page.evaluate(f'!!{drawer}')
@@ -94,6 +127,8 @@ def scenario(f, browser, name, state, connector, **context_options):
         # Short interruption: the connector restarts well inside the grace period.
         page.evaluate(OBSERVE)
         f.stop_connector(connector)
+        if link:
+            check('share: unavailable while the computer is away', public(link)[0] == 503)
         check(f'{name}: navigation button shows reconnecting',
               wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='reconnecting'", 30))
         frozen = page.evaluate("!!document.querySelector('.xterm') && !document.querySelector('[data-testid=connection-workspace]')")
@@ -107,6 +142,10 @@ def scenario(f, browser, name, state, connector, **context_options):
               seen['kept'] and not seen['statusPage'] and not seen['banner'] and not seen['terminalGone'], str(seen))
         check(f'{name}: button went connected, reconnecting, connected', seen['links'] == ['connected', 'reconnecting', 'connected'], str(seen['links']))
         check(f'{name}: terminal accepts input again after reconnecting', shell(page, 'echo $((5000+432))', '5432', timeout=30))
+        if link:
+            time.sleep(1.0)
+            status, text = public(link)
+            check('share: the same live link works again after the connector restarted', status == 200 and '5432' in text, status)
 
         # Long outage: after the grace period the status page takes over, without stale terminals.
         f.stop_connector(connector)
@@ -116,6 +155,11 @@ def scenario(f, browser, name, state, connector, **context_options):
         check(f'{name}: the workspace returns when the computer is back',
               wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 90))
         check(f'{name}: terminal accepts input after the outage', shell(page, 'echo $((6000+543))', '6543', timeout=30))
+        if link:
+            share_dialog(page)
+            page.click('[data-testid="stop-share"]')
+            check('share: stopping it in the app ends the link', wait_for(page, "!document.querySelector('[data-testid=share-link]')", 15) and public(link)[0] == 404)
+            page.click('[aria-label="Close sharing"]')
         check(f'{name}: no page errors', not page.errors, '; '.join(page.errors[:3]))
     finally:
         context.close()

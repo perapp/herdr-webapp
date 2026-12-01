@@ -164,6 +164,42 @@ InputGate, connection generations and asynchronous upload/command checks. No
 queued offline input or replayed mutations across connection epochs. Bytes already
 accepted by a live transport cannot be recalled; use bounded buffers/liveness.
 
+## Public shared-pane links
+
+Optional and outside the paired, end-to-end encrypted session. A link is
+`<channel root>share/<machineId>/<token>`; `token` is 24 random bytes, base64url
+(32 characters), generated and verified only by the connector. The relay keeps
+no link, text or index of them, and must not log the path.
+
+- `registered` adds `shares: true` on a relay that serves them (never with
+  enterprise mode). Only then may a connector send `{type:"shares"}`, and only
+  after that does the relay forward requests to it. Older peers on either side
+  never see a new message type.
+- `GET share/<machineId>/<token>[?format=html|text|json][&since=<rev>]` is
+  unauthenticated. The relay validates the shapes, applies the per-address
+  admission bucket, at most 10 requests/s per computer, 16 waiting per computer
+  and 256 in total, then sends the connector
+  `{type:"share",requestId,token,since}`.
+- The connector replies `{type:"shared",requestId,status,body}` within 15 s:
+  `200` with `body` `{v:1,title,live,text,rev,createdAt,updatedAt,ended}`
+  (`text` at most 256 KiB), `304` when `since` equals the current `rev`, `404`
+  for an unknown or stopped link. A reply for an unknown `requestId`, or from
+  another connector, is ignored. Tokens are compared in constant time.
+- No registered, announcing connector, no answer in time or a malformed body
+  give `503`; an unknown link gives `404`. The two are indistinguishable for a
+  computer that never registered.
+- The relay renders the reply itself. `body` is untrusted: text and title are
+  HTML-escaped into a fixed document whose only script and style are hash-pinned
+  by `Content-Security-Policy`, with `default-src 'none'` and
+  `sandbox allow-scripts` (an opaque origin: no access to the application's
+  storage, keys or cookies). Responses are `no-store`, `noindex`,
+  `Referrer-Policy: no-referrer` and `Access-Control-Allow-Origin: *`, since
+  the token is the only credential and the sandboxed page polls cross-origin.
+- A link grants reading that pane's text only. It never yields a session, TURN
+  credentials, input, or any other route.
+
+The local/LAN server serves the same page at `share/<token>` from its own store.
+
 ## Public release / launcher contract
 
 `GET /client/manifest.json`:

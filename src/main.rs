@@ -24,6 +24,7 @@ mod relay_main;
 mod relay_pairings;
 mod relay_server;
 mod relay_wire;
+mod shares;
 mod terminal;
 mod topology;
 mod update;
@@ -372,6 +373,12 @@ async fn main() -> anyhow::Result<()> {
         .join("web-push");
     let notifications = notifications::Notifications::open(&notification_dir)?;
     let _ = core.notifications.set(notifications.clone());
+    // Served by this process at /share/<token>, to anyone who can reach it.
+    let _ = core.shares.set(shares::Shares::open(
+        notification_dir.with_file_name("shares.json"),
+        "share/".into(),
+        false,
+    )?);
     let app = Arc::new(App {
         core: core.clone(),
         updates: updates.clone(),
@@ -558,6 +565,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/terminal", get(terminal::upgrade))
         .merge(notifications::routes())
         .merge(attachments::routes())
+        .merge(shares::routes())
         .merge(update::routes())
         .merge(component_updates::routes())
         .merge(access::router(app.core.notifications.get().cloned()))

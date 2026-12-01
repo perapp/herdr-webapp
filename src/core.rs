@@ -79,6 +79,8 @@ pub struct Core {
     metadata: Notify,
     metadata_epoch: std::sync::atomic::AtomicU64,
     pub notifications: std::sync::OnceLock<Arc<crate::notifications::Notifications>>,
+    /// Public read-only pane links of this computer, where the mode has them.
+    pub shares: std::sync::OnceLock<Arc<crate::shares::Shares>>,
     pub notification_events: tokio::sync::broadcast::Sender<crate::notifications::Observation>,
 }
 impl Core {
@@ -94,6 +96,7 @@ impl Core {
             metadata: Notify::new(),
             metadata_epoch: std::sync::atomic::AtomicU64::new(0),
             notifications: std::sync::OnceLock::new(),
+            shares: std::sync::OnceLock::new(),
             notification_events: tokio::sync::broadcast::channel(1024).0,
         })
     }

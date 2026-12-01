@@ -535,6 +535,7 @@ fn allowed(method: &str, path: &str) -> bool {
             | "/api/state"
             | "/api/notifications"
             | "/api/component-updates"
+            | "/api/shares"
             | "/api/access",
         )
         | (
@@ -542,6 +543,8 @@ fn allowed(method: &str, path: &str) -> bool {
             "/api/rpc"
             | "/api/access/rotate"
             | "/api/access/link"
+            | "/api/shares"
+            | "/api/shares/revoke"
             | "/api/component-updates/check"
             | "/api/component-updates/install"
             | "/api/topology"

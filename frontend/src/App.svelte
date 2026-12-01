@@ -12,6 +12,7 @@
   import { MOBILE_QUERY, adjacentPane, closeImpact, drawnTerminals, paneTitle, panePosition, resolvePane, selectCreated, selectPane, visiblePanes } from './lib/navigation';
   import { keyboardDetector, longPress, swipe } from './lib/gestures';
   import RowMenu from './RowMenu.svelte';
+  import ShareDialog from './ShareDialog.svelte';
   import { keepPane, mountedPanes } from './lib/keptPanes';
   import type { KeptPane } from './lib/keptPanes';
   import type { RowMenuItem } from './RowMenu.svelte';
@@ -63,6 +64,19 @@
   const showKeys = $derived(keysOverride ?? (terminalPrefs.autoKeys && keyboardOpen));
   let rowMenu = $state<{ title: string; items: RowMenuItem[] } | null>(null);
   let showSettings = $state(false);
+  // A public read-only link to one pane's text; the pane must have a terminal.
+  let sharing = $state<{ terminal: string; title: string }>();
+  const shareTerminal = (pane: LayoutNode | undefined, on: string | null) => typeof pane?.content?.terminal === 'string' ? qualify(pane.content.terminal, on) : '';
+  function sharePane(pane: LayoutNode | undefined, on: string | null, title: string) {
+    const terminal = shareTerminal(pane, on);
+    if (!terminal) return;
+    dismissActions(); closeNavigation();
+    sharing = { terminal, title };
+  }
+  function shareCurrent() {
+    if (!selected || !tab || !activePane) return;
+    sharePane(activePane, selected.document.on, paneTitle(activePane, selected.document.on, snapshot.terminals, Math.max(0, visiblePanes(tab.root).findIndex(pane => pane.id === activePane.id))));
+  }
   let computerDetails = $state<{ on: string | null; name: string }>();
   let computerTrigger: HTMLButtonElement | undefined;
   let reopenNavigation = false;
@@ -241,6 +255,7 @@
     const disabled = !ready || treeBusy || !!document.error;
     rowMenu = { title: name, items: [
       { label: 'Split pane', disabled, run: () => treeAction('split', document, space, item, pane) },
+      { label: 'Share pane…', disabled: !ready || !shareTerminal(pane, document.on), run: () => sharePane(pane, document.on, name) },
       { label: 'Close pane', danger: true, disabled, run: () => treeAction('close-pane', document, space, item, pane) },
     ] };
   }
@@ -258,6 +273,7 @@
     rowMenu = { title: `${selected.name} / ${readable(item.name, 'Tab')}`, items: [
       { label: 'New tab', disabled, run: () => treeAction('new-tab', document, space) },
       { label: 'Split pane', disabled: disabled || !pane, run: () => treeAction('split', document, space, item, pane) },
+      { label: 'Share pane…', disabled: !ready || !shareTerminal(pane, document.on), run: shareCurrent },
       { label: 'Rename tab', disabled, run: () => treeAction('rename-tab', document, space, item) },
       { label: 'Rename workspace', disabled, run: () => treeAction('rename-space', document, space) },
       { label: 'Close pane', danger: true, disabled: disabled || !pane, run: () => treeAction('close-pane', document, space, item, pane) },
@@ -586,8 +602,9 @@
 {/if}
 {#if modal}<TopologyDialog {...modal} close={() => modal = null} saved={topologySaved} />{/if}
 {#if rowMenu}<RowMenu title={rowMenu.title} items={rowMenu.items} close={() => rowMenu = null} />{/if}
+{#if sharing}<ShareDialog terminal={sharing.terminal} title={sharing.title} connected={ready} {peerMode} close={() => sharing = undefined} />{/if}
 <AgentPresence
-  ready={ready && !sidebarOpen && !showSettings && !modal && !computerDetails}
+  ready={ready && !sidebarOpen && !showSettings && !modal && !computerDetails && !sharing}
   terminals={snapshot.terminals}
   visible={drawnTerminals(mobile ? activePane : zoomed || tab?.root, selected?.document.on ?? null, view.stacks)}/>
 <NotificationPresence
@@ -638,6 +655,7 @@
   <button disabled={!ready || !selected} onclick={() => action('rename-space')}>Rename workspace</button>
   <button disabled={!ready || !tab} onclick={() => action('rename-tab')}>Rename tab</button>
   <button disabled={!ready || !focused} onclick={() => action('split')}>Split pane</button>
+  <button disabled={!ready || !shareTerminal(activePane, selected?.document.on ?? null)} onclick={shareCurrent}>Share pane…</button>
   <button class="danger" disabled={!ready || !focused} onclick={() => action('close-pane')}>Close pane</button>
   <button class="danger" disabled={!ready || !tab} onclick={() => action('close-tab')}>Close tab</button>
   <button class="danger" disabled={!ready || !selected} onclick={() => action('close-space')}>Close workspace</button>

@@ -39,6 +39,8 @@ export default defineConfig({
     // to make a foreign origin appear trusted by the backend.
     proxy: {
       '/api': { target: apiTarget.origin, ws: true, changeOrigin: false, rewriteWsOrigin: false },
+      // Public shared-pane pages are rendered by the backend, not by the app.
+      '/share': { target: apiTarget.origin, changeOrigin: false },
     },
   },
 });

@@ -127,6 +127,42 @@ HTTP requires `--allow-http-loopback` on both relay and connector with a loopbac
 origin/bind; production requires HTTPS. No edge, DNS or router changes are made by
 these commands automatically.
 
+## Share a pane
+
+**Share pane…** (pane ⋯ menu, workspace actions, or a long press on the phone's
+location bar) creates a public, read-only link to that pane's text:
+
+- **Live** follows the pane for as long as the link exists.
+- **Snapshot** keeps the text as it was when you created the link.
+
+Copy the link, show it as a QR code, or open it. Anyone who can reach the
+address and has the link can read the pane: in a browser, or as plain text for
+an agent or script with `?format=text` (`?format=json` adds title, kind and
+times). No sign-in, no typing, no other pane.
+
+```sh
+curl -fsS 'https://herdr-webapp.perapp.dev/share/<computer>/<token>?format=text'
+```
+
+What to know before sharing:
+
+- The link is the only secret (192 random bits) and is not listed anywhere.
+  Treat it like the text it shows. Check the pane for passwords and keys first;
+  a live link also shows whatever appears there later.
+- Links last until you choose **Stop sharing** in the same dialog. They survive
+  restarts and updates of the connector or server. `connect-relay
+  --reset-pairings` also removes them; rotating the access token does not.
+- The computer that owns the pane answers every request. Hosted links work only
+  while its connector is running, and LAN links only while the server runs and
+  from where its address is reachable. The relay stores nothing, but it does see
+  the shared text pass through, unlike your own end-to-end encrypted session.
+- Text only, without colours. Shells include up to 2000 lines of scrollback. A
+  full-screen program (an editor, some agents) is read once including its
+  history, which briefly scrolls it; a live link then follows only its screen.
+  At most 256 KiB of text and 32 links per computer.
+- Not available with enterprise (Okta) sign-in, where all access is a signed-in
+  owner. An older relay or connector says that it needs updating.
+
 ## Use the main branch
 
 Main is the **unreleased development channel**. On a computer already running

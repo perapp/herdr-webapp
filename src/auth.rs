@@ -897,10 +897,9 @@ pub async fn security_headers(
             "camera=(), microphone=(), geolocation=()",
         ),
     ] {
-        h.insert(
-            axum::http::HeaderName::from_static(name),
-            axum::http::HeaderValue::from_static(value),
-        );
+        // A shared pane's page brings its own, stricter policy.
+        h.entry(axum::http::HeaderName::from_static(name))
+            .or_insert(axum::http::HeaderValue::from_static(value));
     }
     // Only the asset handler sets its own policy (content-hashed files).
     h.entry(header::CACHE_CONTROL)

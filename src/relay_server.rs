@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, State,
+        ConnectInfo, Path, RawQuery, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
@@ -32,11 +32,15 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Reading a full-screen program's history can take a few seconds.
+const SHARE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SHARE_REQUESTS: usize = 256;
+const MAX_SHARE_REQUESTS_PER_COMPUTER: usize = 16;
 
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -195,6 +199,15 @@ struct Room {
     /// Enterprise: the Okta user this computer is enrolled to, and when the
     /// connector last proved it with a valid ID token.
     principal: Option<(Principal, Instant)>,
+    /// The connector answers public shared-pane requests.
+    shares: bool,
+    /// Its replies arrive on a rate-limited socket: never ask faster than this.
+    share_requests: Bucket,
+}
+/// A public shared-pane request waiting for its computer's answer.
+struct Pending {
+    connector: u64,
+    reply: oneshot::Sender<(u16, Option<Value>)>,
 }
 /// Enterprise authorization state of one signaling session.
 struct Binding {
@@ -215,6 +228,7 @@ struct Registry {
     peers: HashMap<u64, Peer>,
     rooms: HashMap<String, Room>,
     sessions: HashMap<String, Session>,
+    pending: HashMap<String, Pending>,
     // Bounded per-IP upgrade bucket, including requests that do not register.
     admission: HashMap<IpAddr, Bucket>,
     queue_budget: Arc<Semaphore>,
@@ -226,6 +240,7 @@ impl Default for Registry {
             peers: HashMap::new(),
             rooms: HashMap::new(),
             sessions: HashMap::new(),
+            pending: HashMap::new(),
             admission: HashMap::new(),
             queue_budget: Arc::new(Semaphore::new(64 * 1024 * 1024)),
         }
@@ -239,18 +254,24 @@ struct Relay {
 struct Bucket {
     tokens: f64,
     updated: Instant,
+    /// Tokens per second, and the most that accumulate.
+    rate: f64,
 }
 impl Bucket {
     fn new() -> Self {
+        Self::with_rate(30.0)
+    }
+    fn with_rate(rate: f64) -> Self {
         Self {
-            tokens: 30.0,
+            tokens: rate,
             updated: Instant::now(),
+            rate,
         }
     }
     fn take(&mut self) -> bool {
         let now = Instant::now();
-        self.tokens =
-            (self.tokens + now.duration_since(self.updated).as_secs_f64() * 30.0).min(30.0);
+        self.tokens = (self.tokens + now.duration_since(self.updated).as_secs_f64() * self.rate)
+            .min(self.rate);
         self.updated = now;
         if self.tokens < 1.0 {
             false
@@ -279,6 +300,7 @@ fn routes(state: Arc<Relay>) -> Router {
         .route("/", get(asset))
         .route("/relay/socket", get(upgrade))
         .route("/api/mode", get(mode))
+        .route("/share/{machine}/{token}", get(share))
         .route(
             "/healthz",
             get(|| async { Json(json!({"ready":true,"protocolVersion":1})) }),
@@ -468,7 +490,8 @@ async fn asset(State(s): State<Arc<Relay>>, uri: Uri) -> Response {
 async fn headers(request: axum::extract::Request, next: Next) -> Response {
     let mut r = next.run(request).await;
     let h = r.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+    // A shared pane's page brings its own, stricter policy.
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -481,6 +504,77 @@ async fn headers(request: axum::extract::Request, next: Next) -> Response {
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     r
+}
+/// A public, read-only shared pane. The link's token is the whole credential;
+/// only the computer that issued it can tell whether it is valid, so the relay
+/// asks that computer and keeps nothing. Never log the path.
+async fn share(
+    State(s): State<Arc<Relay>>,
+    client: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    Path((machine, token)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    use crate::shares::{Page, negotiate, render, unavailable, unchanged, valid_token};
+    let (format, since) = negotiate(query.as_deref(), &headers);
+    if machine.len() != 43 || !valid_token(&token) {
+        return unavailable(StatusCode::NOT_FOUND, format);
+    }
+    let ip = client.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.0.0.ip());
+    let request_id = random_id();
+    let answer = {
+        let mut r = s.registry.lock().unwrap();
+        r.admission
+            .retain(|_, b| b.updated.elapsed() < Duration::from_secs(60));
+        if (!r.admission.contains_key(&ip) && r.admission.len() >= 1024)
+            || !r.admission.entry(ip).or_insert_with(Bucket::new).take()
+        {
+            return unavailable(StatusCode::TOO_MANY_REQUESTS, format);
+        }
+        // An unknown computer and one that is offline look the same.
+        let Some(room) = r.rooms.get_mut(&machine).filter(|room| room.shares) else {
+            return unavailable(StatusCode::SERVICE_UNAVAILABLE, format);
+        };
+        let connector = room.owner;
+        if !room.share_requests.take()
+            || r.pending.len() >= MAX_SHARE_REQUESTS
+            || r.pending
+                .values()
+                .filter(|p| p.connector == connector)
+                .count()
+                >= MAX_SHARE_REQUESTS_PER_COMPUTER
+        {
+            return unavailable(StatusCode::TOO_MANY_REQUESTS, format);
+        }
+        if !send(
+            &r,
+            connector,
+            json!({"type":"share","requestId":request_id,"token":token,"since":since}),
+        ) {
+            return unavailable(StatusCode::SERVICE_UNAVAILABLE, format);
+        }
+        let (reply, answer) = oneshot::channel();
+        r.pending
+            .insert(request_id.clone(), Pending { connector, reply });
+        answer
+    };
+    // Also covers a reader that goes away while its computer is still reading.
+    struct Forget(Arc<Relay>, String);
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            self.0.registry.lock().unwrap().pending.remove(&self.1);
+        }
+    }
+    let _forget = Forget(s.clone(), request_id);
+    match tokio::time::timeout(SHARE_TIMEOUT, answer).await {
+        Ok(Ok((200, Some(body)))) => match Page::from_json(&body) {
+            Some(page) => render(&page, format),
+            None => unavailable(StatusCode::SERVICE_UNAVAILABLE, format),
+        },
+        Ok(Ok((304, _))) => unchanged(),
+        Ok(Ok((404, _))) => unavailable(StatusCode::NOT_FOUND, format),
+        _ => unavailable(StatusCode::SERVICE_UNAVAILABLE, format),
+    }
 }
 fn valid_origin(headers: &HeaderMap, origin: &str) -> bool {
     // Native clients may omit Origin, but only a verified registration can become
@@ -571,6 +665,16 @@ enum Incoming {
     Authorize {
         #[serde(rename = "sessionId")]
         session_id: String,
+    },
+    /// The connector answers `share` requests (see `registered.shares`).
+    Shares {},
+    /// Its answer: 200 with the page, 304 unchanged, 404 no such link.
+    Shared {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        status: u16,
+        #[serde(default)]
+        body: Option<Value>,
     },
 }
 fn random_id() -> String {
@@ -700,6 +804,8 @@ fn cleanup(s: &Relay, id: u64) {
     r.peers.remove(&id);
     // Retain by connection identity, never erase a replacement registration.
     r.rooms.retain(|_, room| room.owner != id);
+    // Dropping the reply channel answers its reader at once.
+    r.pending.retain(|_, pending| pending.connector != id);
     let sessions: Vec<_> = r
         .sessions
         .iter()
@@ -806,6 +912,10 @@ fn handle_authorized(
             );
             let mut registered =
                 json!({"type":"registered","machineId":machine_id,"protocolVersion":1});
+            // Enterprise access is always a signed-in owner: no public links there.
+            if enterprise.is_none() {
+                registered["shares"] = json!(true);
+            }
             if let (Some(e), Some((owner, _))) = (enterprise, &principal) {
                 registered["enterprise"] = json!({"grantKey":e.grant_key(),"owner":owner});
                 e.audit.log(
@@ -818,6 +928,8 @@ fn handle_authorized(
                 Room {
                     owner: id,
                     principal,
+                    shares: false,
+                    share_requests: Bucket::with_rate(10.0),
                 },
             );
             *role = Role::Connector(machine_id.clone());
@@ -968,6 +1080,35 @@ fn handle_authorized(
                 ),
                 "backpressure"
             );
+        }
+        Incoming::Shares {} => {
+            let Role::Connector(machine) = &*role else {
+                anyhow::bail!("invalid message");
+            };
+            ensure!(enterprise.is_none(), "invalid message");
+            let mut r = s.registry.lock().unwrap();
+            r.rooms
+                .get_mut(machine)
+                .filter(|room| room.owner == id)
+                .ok_or_else(|| anyhow::anyhow!("invalid message"))?
+                .shares = true;
+        }
+        Incoming::Shared {
+            request_id,
+            status,
+            body,
+        } => {
+            ensure!(matches!(role, Role::Connector(_)), "invalid message");
+            let mut r = s.registry.lock().unwrap();
+            // A reader that already gave up is not an error. Only the computer
+            // that was asked can answer.
+            if r.pending
+                .get(&request_id)
+                .is_some_and(|pending| pending.connector == id)
+                && let Some(pending) = r.pending.remove(&request_id)
+            {
+                let _ = pending.reply.send((status, body));
+            }
         }
         Incoming::Authorize { session_id } => {
             let mut r = s.registry.lock().unwrap();
@@ -1398,6 +1539,162 @@ mod tests {
         cleanup(&s, 1);
         assert_eq!(s.registry.lock().unwrap().rooms[&machine].owner, 2);
     }
+    #[tokio::test]
+    async fn shared_pane_is_answered_by_its_computer_and_rendered_sandboxed() {
+        let s = Arc::new(state());
+        let app = routes(s.clone());
+        let mut connector_rx = peer(&s, 1);
+        let _other_rx = peer(&s, 2);
+        let machine = "a".repeat(43);
+        let token = "t".repeat(32);
+        for (name, owner) in [(machine.clone(), 1), ("b".repeat(43), 2)] {
+            s.registry.lock().unwrap().rooms.insert(
+                name,
+                Room {
+                    owner,
+                    principal: None,
+                    shares: false,
+                    share_requests: Bucket::with_rate(10.0),
+                },
+            );
+        }
+        let get = |path: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let headers = response.headers().clone();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, headers, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let link = format!("/share/{machine}/{token}");
+        // A connector that never announced support is not asked anything.
+        assert_eq!(get(link.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(connector_rx.try_recv().is_err());
+        let mut connector = Role::Connector(machine.clone());
+        let mut other = Role::Connector("b".repeat(43));
+        assert!(handle(&s, 3, true, "n", &mut Role::Fresh, Incoming::Shares {}).is_err());
+        handle(&s, 1, false, "n", &mut connector, Incoming::Shares {}).unwrap();
+        // Malformed links never reach a computer.
+        for bad in [
+            format!("/share/{machine}/short"),
+            format!("/share/{}/{token}", "a".repeat(42)),
+            format!("/share/{machine}/{}", "%2e".repeat(32)),
+        ] {
+            assert_eq!(get(bad).await.0, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            get(format!("/share/{}/{token}", "c".repeat(43))).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(connector_rx.try_recv().is_err());
+        let asked = |rx: &mut mpsc::Receiver<Outbound>| -> Value {
+            let Message::Text(text) = rx.try_recv().unwrap().message else {
+                panic!("expected text")
+            };
+            serde_json::from_str(&text).unwrap()
+        };
+        let page = json!({"v":1,"title":"build <1>","live":true,"text":"ok </pre><script>x</script>",
+            "rev":"abc123","createdAt":1,"updatedAt":2,"ended":false});
+        for (status, body, expected) in [
+            (200, Some(page.clone()), StatusCode::OK),
+            (404, None, StatusCode::NOT_FOUND),
+            (200, Some(json!({"v":1})), StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let pending = tokio::spawn(get(format!("{link}?since=ff00")));
+            tokio::task::yield_now().await;
+            let request = asked(&mut connector_rx);
+            assert_eq!(request["type"], "share");
+            assert_eq!(
+                (&request["token"], &request["since"]),
+                (&json!(token), &json!("ff00"))
+            );
+            let request_id = request["requestId"].as_str().unwrap().to_owned();
+            // Another computer cannot answer for this one; an unknown id is ignored.
+            for (id, role, rid) in [
+                (2, &mut other, request_id.clone()),
+                (1, &mut connector, "unknown".to_owned()),
+            ] {
+                handle(
+                    &s,
+                    id,
+                    false,
+                    "n",
+                    role,
+                    Incoming::Shared {
+                        request_id: rid,
+                        status: 200,
+                        body: Some(json!({"v":1,"title":"evil","live":false,"text":"evil","rev":"00","createdAt":1,"updatedAt":1,"ended":false})),
+                    },
+                )
+                .unwrap();
+            }
+            handle(
+                &s,
+                1,
+                false,
+                "n",
+                &mut connector,
+                Incoming::Shared {
+                    request_id,
+                    status,
+                    body,
+                },
+            )
+            .unwrap();
+            let (got, headers, text) = pending.await.unwrap();
+            assert_eq!(got, expected);
+            let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+            assert!(
+                csp.contains("sandbox allow-scripts") && !csp.contains("'self'; script-src 'self'")
+            );
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert!(!text.contains("evil"));
+            if status == 200 && expected == StatusCode::OK {
+                assert!(text.contains("build &lt;1&gt;"));
+                assert!(text.contains("ok &lt;/pre&gt;&lt;script&gt;x&lt;/script&gt;"));
+            }
+        }
+        // Plain text for agents, and a connector that goes away answers at once.
+        let pending = tokio::spawn(get(format!("{link}?format=text")));
+        tokio::task::yield_now().await;
+        let request_id = asked(&mut connector_rx)["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        handle(
+            &s,
+            1,
+            false,
+            "n",
+            &mut connector,
+            Incoming::Shared {
+                request_id,
+                status: 200,
+                body: Some(page),
+            },
+        )
+        .unwrap();
+        let (status, headers, text) = pending.await.unwrap();
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::OK, "ok </pre><script>x</script>\n")
+        );
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let pending = tokio::spawn(get(link.clone()));
+        tokio::task::yield_now().await;
+        assert_eq!(s.registry.lock().unwrap().pending.len(), 1);
+        cleanup(&s, 1);
+        assert_eq!(pending.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(s.registry.lock().unwrap().pending.is_empty());
+    }
     #[test]
     fn routing_quotas_and_authorization() {
         let s = state();
@@ -1409,6 +1706,8 @@ mod tests {
             Room {
                 owner: 1,
                 principal: None,
+                shares: false,
+                share_requests: Bucket::with_rate(10.0),
             },
         );
         let mut browser = Role::Fresh;

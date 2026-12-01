@@ -92,6 +92,30 @@ pub struct ConnectorConfig {
     /// Enabled enterprise mode: the Okta-enrolled owner of this computer.
     pub enterprise: Option<Arc<Enrollment>>,
 }
+const SHARES_NEED_RELAY: &str =
+    "This relay does not serve shared pane links yet. Update the relay and try again.";
+const SHARES_ENTERPRISE: &str =
+    "Shared pane links are public, so they are not available with enterprise sign-in.";
+/// Answer one public shared-pane request. The token is a credential: no logging.
+async fn answer_share(core: Arc<Core>, request: Value, outgoing: mpsc::Sender<Value>) {
+    let id = request["requestId"].clone();
+    let (status, body) = match (core.shares.get(), request["token"].as_str()) {
+        (Some(shares), Some(token)) => {
+            match shares.public(&core, token, request["since"].as_str()).await {
+                crate::shares::Public::Missing => (404, Value::Null),
+                crate::shares::Public::Unchanged => (304, Value::Null),
+                crate::shares::Public::Page(page) => (200, page.to_json()),
+            }
+        }
+        _ => (404, Value::Null),
+    };
+    let mut reply = json!({"type":"shared","requestId":id,"status":status,"body":body});
+    // Heavily escaped text must not exceed the relay's message bound.
+    if reply.to_string().len() > 1_900_000 {
+        reply = json!({"type":"shared","requestId":id,"status":503});
+    }
+    let _ = outgoing.send(reply).await;
+}
 fn accepted_payload(computer_name: Option<&str>) -> Value {
     let mut payload = json!({"kind":"accepted","version":crate::build_info::VERSION,"protocolVersion":1,"build":crate::build_info::BuildInfo::current()});
     if let Some(name) = computer_name {
@@ -740,6 +764,14 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
     let authorized_owners = pairings.lock().await.authorized_owners();
     notifications.retain_owners(&authorized_owners).await?;
     let _ = core.notifications.set(notifications.clone());
+    // Public pane links name this computer, so its relay can find who answers.
+    let shares = crate::shares::Shares::open(
+        config.state_dir.join("shares.json"),
+        format!("share/{machine}/"),
+        config.reset_pairings,
+    )?;
+    shares.set_unsupported(Some(SHARES_NEED_RELAY));
+    let _ = core.shares.set(shares);
     // Dropping the set aborts both process-lifetime workers on every exit path.
     let mut background = JoinSet::new();
     background.spawn(notifications.observe(core.notification_events.subscribe()));
@@ -931,6 +963,21 @@ where
         );
     }
     let (outgoing, mut output) = mpsc::channel(64);
+    // Only a relay that says so understands the announcement and sends requests.
+    if let Some(shares) = core.shares.get() {
+        if config.enterprise.is_some() {
+            shares.set_unsupported(Some(SHARES_ENTERPRISE));
+        } else if registered["shares"] == true {
+            socket
+                .send(Message::Text(json!({"type":"shares"}).to_string().into()))
+                .await?;
+            shares.set_unsupported(None);
+        } else {
+            shares.set_unsupported(Some(SHARES_NEED_RELAY));
+        }
+    }
+    let share_output = outgoing.clone();
+    let mut share_requests = JoinSet::new();
     let endpoint = Arc::new(Endpoint {
         identity,
         origin,
@@ -969,6 +1016,7 @@ where
             },
             Some(value) = output.recv() => { tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Text(value.to_string().into()))).await??; },
             Some(done) = workers.join_next(), if !workers.is_empty() => { if let Ok(id) = done { sessions.remove(&id); } },
+            Some(_) = share_requests.join_next(), if !share_requests.is_empty() => {},
             message = socket.next() => {
                 let Some(message) = message else { break; };
                 let message = message?;
@@ -1017,6 +1065,15 @@ where
                         if !renewed { sessions.remove(&id); }
                     },
                     Some("ended") => { sessions.remove(&id); },
+                    // A public reader of a shared pane link. Bounded here as well as by the relay.
+                    Some("share") => {
+                        ensure!(value["requestId"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128), "invalid share request");
+                        if share_requests.len() >= 16 {
+                            let _ = share_output.try_send(json!({"type":"shared","requestId":value["requestId"],"status":503}));
+                        } else {
+                            share_requests.spawn(answer_share(endpoint.core.clone(), value, share_output.clone()));
+                        }
+                    },
                     _ => bail!("unexpected relay message"),
                 }
             },

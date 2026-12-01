@@ -31,6 +31,10 @@ latest main commit on main.
 Main Linux builds require glibc 2.35+ (x86-64) or 2.39+ (ARM64). See the
 [usage guide](docs/usage.md#use-the-main-branch) for details and source builds.
 
+**Share pane…** in a pane's menu makes a public read-only link (live or snapshot,
+also as a QR code) for another device, another person or an agent; see
+[Share a pane](docs/usage.md#share-a-pane).
+
 **QR links grant full shell access. Keep them private.** Connections use encrypted
 WebRTC; the hosting origin is trusted to supply the application. Stopping the
 connector does not stop Core or its terminals.
