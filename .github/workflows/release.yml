@@ -89,8 +89,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install Rust and target
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.90.0
           rustup target add '${{ matrix.target }}'
       - name: Target C compiler and execution prerequisites
         env:

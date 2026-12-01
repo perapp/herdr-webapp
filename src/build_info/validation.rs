@@ -133,6 +133,6 @@ pub fn display_version(
         &date[14..16],
         &date[17..19],
         zone,
-        &revision[..7].to_ascii_lowercase()
+        revision[..7].to_ascii_lowercase()
     ))
 }
