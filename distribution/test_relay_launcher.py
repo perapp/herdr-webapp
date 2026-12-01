@@ -374,6 +374,7 @@ while True:
         self.wait_ready()
         second = self.launch()
         self.assertEqual(second.wait(5), 1)
+        self.assertIn(b'already running', second.stderr.read())
         self.assertIsNone(child.poll())
         self.publish('0.9.0')
         time.sleep(0.3)

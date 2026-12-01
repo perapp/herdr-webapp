@@ -240,6 +240,10 @@ class Incompatible(Error):
     pass
 
 
+class AlreadyRunning(Error):
+    pass
+
+
 def version(value):
     if not isinstance(value, str) or len(value) > 64 or not VERSION.fullmatch(value):
         raise Error('invalid release version (expected stable x.y.z)')
@@ -714,7 +718,7 @@ class Supervisor:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise Error('a connector supervisor for this relay is already running') from None
+                raise AlreadyRunning() from None
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, self.interrupted)
             # Recover bounded disk use after an uncatchable crash during a prior download/save.
@@ -846,6 +850,10 @@ def main():
         return 1
     except Incompatible as error:
         print('Relay launcher incompatible: ' + str(error), file=sys.stderr)
+        return 1
+    except AlreadyRunning:
+        print('Herdr Web is already running for this relay on this computer. '
+              'Use that one, or stop it with Ctrl+C in its terminal before starting another.', file=sys.stderr)
         return 1
     except (Error, OSError, ValueError):
         print('Relay launcher failed. Check relay compatibility, connectivity and private cache/state permissions.', file=sys.stderr)
