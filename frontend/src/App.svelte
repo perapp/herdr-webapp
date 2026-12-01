@@ -7,7 +7,7 @@
   import { createAgentChangeTracker, groupAgents, readAgentSort, saveAgentSort, type AgentSortMode } from './lib/agentSort';
   import { createPaneHistory, readyAgents, nextReadyAgent } from './lib/paneHistory';
   import ComputerDetailsDialog from './ComputerDetailsDialog.svelte';
-  import { transportEvents } from './lib/transport';
+  import { onTransportChange, transportEvents, transportLive } from './lib/transport';
   import type { EventSourceLike } from './lib/transport';
   import { MOBILE_QUERY, adjacentPane, closeImpact, drawnTerminals, paneTitle, panePosition, resolvePane, selectCreated, selectPane, visiblePanes } from './lib/navigation';
   import { keyboardDetector, longPress, swipe } from './lib/gestures';
@@ -38,7 +38,7 @@
   import type { SharedDocument, SharedSpace, SharedTab, LayoutNode } from './lib/schema';
   import { blankView, loadView, saveView } from './lib/view';
 
-  let { initialToken = '', peerMode = false, peerVersion = '', serverMode, peerBuild, computers = [], selectedComputer = '', onConnections }: { initialToken?: string; peerMode?: boolean; peerVersion?: string; serverMode?: unknown; peerBuild?: unknown; computers?: { id: string; name: string }[]; selectedComputer?: string; onConnections?: () => void } = $props();
+  let { initialToken = '', peerMode = false, peerVersion = '', serverMode, peerBuild, computers = [], selectedComputer = '', onConnections, reconnecting = false }: { reconnecting?: boolean; initialToken?: string; peerMode?: boolean; peerVersion?: string; serverMode?: unknown; peerBuild?: unknown; computers?: { id: string; name: string }[]; selectedComputer?: string; onConnections?: () => void } = $props();
   // RelayApp mounts us only after the authenticated peer service is ready.
   // Do not paint the local sign-in page for that first frame.
   let auth = $state<'checking' | 'signed-out' | 'signed-in'>((() => peerMode ? 'signed-in' : 'checking')());
@@ -99,6 +99,8 @@
   const activeTerminal = $derived(snapshot.terminals.find(terminal => terminalAddress(terminal) === (selected && typeof activePane?.content?.terminal === 'string' ? qualify(activePane.content.terminal, selected.document.on) : '')));
   const zoomed = $derived(tab && view.zoomed[tabKey] ? findNode(tab.root, view.zoomed[tabKey]) : undefined);
   const ready = $derived(snapshot.connected && snapshot.metadataReady !== false && streamLive);
+  // Shown on the navigation button, so a reconnect never replaces the workspace.
+  const link = $derived(reconnecting || !ready ? 'reconnecting' : 'connected');
   const agents = $derived(agentTree(snapshot.documents, snapshot.terminals));
   // App is mounted per authenticated connection; no navigation crosses computers.
   const sortComputer = untrack(() => selectedComputer || null);
@@ -333,6 +335,9 @@
     window.visualViewport?.addEventListener('resize', updateViewport);
     view = loadView();
     viewLoaded = true;
+    // The workspace stays mounted while its computer reconnects; resume live
+    // state on the replacement transport. Nothing sent meanwhile is replayed.
+    const stopTransport = peerMode ? onTransportChange(() => { if (!disposed && transportLive()) void start(); }) : () => {};
     void (async () => {
       if (peerMode) { auth = 'signed-in'; await start(); return; }
       const linkToken = initialToken;
@@ -349,7 +354,7 @@
         if (!(e instanceof ApiError && e.status === 401)) loginError = 'Could not reach the server. Check the connection and try signing in.';
       }
     })();
-    return () => { disposed = true; stop(); stopAppearance(); media.removeEventListener('change', updateMobile); window.visualViewport?.removeEventListener('resize', updateViewport); document.removeEventListener('pointerdown', outsideActions); document.removeEventListener('keydown', escapeActions); };
+    return () => { disposed = true; stop(); stopTransport(); stopAppearance(); media.removeEventListener('change', updateMobile); window.visualViewport?.removeEventListener('resize', updateViewport); document.removeEventListener('pointerdown', outsideActions); document.removeEventListener('keydown', escapeActions); };
   });
 </script>
 
@@ -432,6 +437,8 @@
       <div class="app-brand">
         <button
           class="navigation-toggle"
+          data-link={link}
+          title={link === 'connected' ? 'Connected' : 'Reconnecting… Input is paused until connected.'}
           aria-label="Toggle navigation"
           aria-expanded={sidebarOpen}
           aria-controls="navigation-drawer"
@@ -518,7 +525,7 @@
         {@render settingsFooter()}
     </dialog>
     <main class="workspace" id="workspace" aria-label={selected ? `${selected.name} terminals` : 'Terminals'}>
-      {#if error || snapshot.error || !snapshot.connected}
+      {#if !reconnecting && (error || snapshot.error || !snapshot.connected)}
         <div class="connection-banner" role="status"><span>{error || snapshot.error || 'The Herdr core is disconnected. Reconnecting…'}</span><button onclick={() => void start()}>Reconnect</button></div>
       {/if}
       {#if selected && tab}

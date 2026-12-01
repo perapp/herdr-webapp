@@ -27,7 +27,19 @@ export const disconnectedTransport: ApplicationTransport = {
   socket: () => { throw new Error('Computer disconnected'); },
 };
 let active: ApplicationTransport | undefined;
-export function setApplicationTransport(transport: ApplicationTransport | undefined): void { active = transport; }
+const listeners = new Set<() => void>();
+export function setApplicationTransport(transport: ApplicationTransport | undefined): void {
+  if (active === transport) return;
+  active = transport;
+  for (const listener of [...listeners]) listener();
+}
+/** False only while a relay computer is unreachable; direct LAN access is always live. */
+export function transportLive(): boolean { return active !== disconnectedTransport; }
+/** A workspace kept on screen across a reconnect resumes on the replacement transport. */
+export function onTransportChange(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 export function transportRequest(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   return active ? active.request(input, init) : fetch(channelInput(input), init);
 }

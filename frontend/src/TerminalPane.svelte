@@ -3,7 +3,7 @@
   import { reloadContext } from './lib/mainReload';
   import type { ReloadSafety } from './lib/mainReload';
   const reloadSafety = getContext<ReloadSafety | undefined>(reloadContext);
-  import { transportSocket } from './lib/transport';
+  import { onTransportChange, transportLive, transportSocket } from './lib/transport';
   import type { SocketLike } from './lib/transport';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
@@ -420,6 +420,14 @@
     observer.observe(host);
     function connect() {
       clearTimeout(timer);
+      // The computer is unreachable: keep the last screen visible with input
+      // paused, and attach afresh when its replacement transport arrives.
+      if (!transportLive()) {
+        attached = false; term.options.disableStdin = true;
+        status = 'Disconnected';
+        detail = 'Reconnecting to your computer… Input is paused until connected.';
+        return;
+      }
       const current = ++generation;
       connectionEpoch = current;
       socket?.close();
@@ -494,9 +502,11 @@
       };
     }
     reconnect = () => { attempt = 0; connect(); };
+    const stopTransport = onTransportChange(() => { if (!disposed && transportLive()) reconnect(); });
     connect();
     return () => {
       disposed = true; generation++; uploadController?.abort(); clearTimeout(timer); cancelAnimationFrame(raf);
+      stopTransport();
       observer.disconnect(); socket?.close(); submission.clear(); scrolling.dispose(); inputSub.dispose();
       unmounted = true; stopPrefs(); gridSub.dispose(); stopRepeat(); scrollSub.dispose(); cursorSub.dispose(); selectionSub.dispose(); handleSub.dispose(); cancelAnimationFrame(placing); viewport?.removeEventListener('scroll', updateScrolled);
       host.removeEventListener('beforeinput', beforeInput, true); host.removeEventListener('paste', paste, true);

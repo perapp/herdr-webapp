@@ -119,10 +119,17 @@
   function stop() {
     generation.invalidate();
     captureActivity();
+    endWorkspace();
     connection?.stop(); connection = undefined;
     setApplicationTransport(disconnectedTransport);
     connectionState = { status: 'Your terminals, wherever you are.' };
   }
+  // How long a live workspace stays visible, paused, while its computer reconnects.
+  const WORKSPACE_GRACE = 20_000;
+  let workspaceLive = $state(false);
+  let workspaceGrace: ReturnType<typeof setTimeout> | undefined;
+  let peerIdentity = $state<{ build?: ConnectionState['build']; version?: string }>({});
+  function endWorkspace() { clearTimeout(workspaceGrace); workspaceGrace = undefined; workspaceLive = false; }
   async function refresh(current = generation.guard()) {
     const saved = await listComputers();
     if (mounted && current()) computers = saved;
@@ -144,8 +151,13 @@
         sessionChecked = Date.now();
         void enterpriseSession().then(session => { if (mounted && current() && !session.authenticated) reauthenticate(); }).catch(() => {});
       }
-      // Relay App is unmounted on loss: no stale terminal, HTTP or upload can replay.
+      // The disconnected transport refuses everything: no stale terminal, HTTP or
+      // upload can replay. A workspace that was live stays on screen, paused, for a
+      // short reconnect; a refusal or a longer outage returns to the status page.
       setApplicationTransport(next.service || disconnectedTransport);
+      if (next.service) { clearTimeout(workspaceGrace); workspaceGrace = undefined; workspaceLive = true; peerIdentity = { build: next.build, version: next.version }; }
+      else if (next.denial || next.status === 'Pairing expired') endWorkspace();
+      else if (workspaceLive && !workspaceGrace) workspaceGrace = setTimeout(endWorkspace, WORKSPACE_GRACE);
       connectionState = next;
       if (next.service) { pairingSource = null; paired?.(); void refresh(current).catch(() => {}); }
     }, forceTurn, () => { if (current()) void updater.check(); }, enterprise);
@@ -266,14 +278,15 @@
       <button class="copy-command" data-testid="enterprise-sign-in-button" onclick={startLogin}>Sign in with Okta</button>
     </section>
   </main>
-{:else if connectionState.service}
+{:else if connectionState.service || workspaceLive}
   {#key selected}
   <App
     onConnections={showConnections}
     {serverMode}
-    peerBuild={connectionState.build}
+    reconnecting={!connectionState.service}
+    peerBuild={peerIdentity.build}
     peerMode={true}
-    peerVersion={connectionState.version}
+    peerVersion={peerIdentity.version}
     computers={computers.map(c => ({ id: c.machineId, name: labelComputer(c) }))}
     selectedComputer={selected}/>
   {/key}

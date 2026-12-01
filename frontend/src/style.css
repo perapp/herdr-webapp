@@ -1157,6 +1157,19 @@ dialog .muted {
   min-height:36px;
   margin:0;
 }
+/* Connection state lives on the navigation button instead of a separate page. */
+.navigation-toggle[data-link=connected] {
+  color:#40a02b;
+}
+.navigation-toggle[data-link=reconnecting] {
+  color:var(--agent-working);
+  animation:link-reconnecting 1s ease-in-out infinite;
+}
+@keyframes link-reconnecting {
+  50% {
+    opacity:.3;
+  }
+}
 /* Flexible labels and content-height chrome keep large UI type usable without scaling
    viewport geometry or xterm's independently configured pixel font. */
 .app-header .navigation-toggle {

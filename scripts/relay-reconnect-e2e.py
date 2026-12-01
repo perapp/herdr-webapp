@@ -1,0 +1,159 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright>=1.47,<2", "cryptography>=43", "websockets>=15,<16"]
+# ///
+"""Relay reconnect in the browser, with real binaries and headless Chrome.
+
+Starts an isolated Core, relay and connector, pairs a phone-sized and a desktop
+browser, then interrupts the connector. A short interruption must keep the
+workspace on screen (paused, state shown on the navigation button) and resume
+terminal input by itself; a long one must return to the connection status page.
+
+Never uses the user's Core and never prints pairing links or tokens. Headless
+Chrome does not prove behaviour on a physical phone or across real networks.
+"""
+import argparse
+import importlib.util
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+
+from playwright.sync_api import sync_playwright
+
+PROJECT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location('herdr_enterprise_e2e', PROJECT / 'scripts/enterprise-e2e.py')
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+check, shell, new_page, dev = base.check, base.shell, base.new_page, base.dev
+TOGGLE = '.navigation-toggle'
+STATUS_PAGE = '[data-testid=connection-workspace]'
+# Records everything the page showed between two checks, not just its end state.
+OBSERVE = """() => {
+  const seen = window.__seen = { links: [], statusPage: false, banner: false, terminalGone: false };
+  const sample = () => {
+    const link = document.querySelector('.navigation-toggle')?.dataset.link;
+    if (link && seen.links.at(-1) !== link) seen.links.push(link);
+    if (document.querySelector('[data-testid=connection-workspace]')) seen.statusPage = true;
+    if (document.querySelector('.connection-banner')) seen.banner = true;
+    if (!document.querySelector('.xterm')) seen.terminalGone = true;
+  };
+  sample();
+  window.__observer?.disconnect();
+  window.__observer = new MutationObserver(sample);
+  window.__observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+  document.querySelector('.app-shell').__kept = true;
+}"""
+
+
+class Fixture(base.Fixture):
+    """The enterprise fixture without its policy: an ordinary relay and connector."""
+    def __init__(self, binary, root):
+        super().__init__(binary, root)
+        plain = root / 'plain-config'
+        plain.mkdir(mode=0o700)
+        self.relay_env['XDG_CONFIG_HOME'] = str(plain)
+
+    def start_relay(self):
+        relay = self.spawn('relay', ['serve-relay', '--allow-http-loopback', '--bind', '127.0.0.1', '--port', str(self.port),
+                                     '--public-origin', self.origin], self.relay_env)
+        self.wait_http('/healthz', relay)
+        return relay
+
+    def stop_connector(self, proc):
+        dev.stop_group(proc)
+        self.children.remove(proc)
+        (self.root / 'connector-a.ready').unlink(missing_ok=True)
+
+
+def wait_for(page, expression, timeout):
+    # Polled through the debugger: the page's CSP forbids wait_for_function's eval.
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if page.evaluate(expression):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def scenario(f, browser, name, state, connector, **context_options):
+    context = browser.new_context(**context_options)
+    page = new_page(context)
+    try:
+        page.goto(f.pairing_url(state))
+        check(f'{name}: pairs and shows a connected navigation button',
+              wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 60))
+        check(f'{name}: terminal accepts input', shell(page, 'echo $((4000+321))', '4321'))
+
+        # Short interruption: the connector restarts well inside the grace period.
+        page.evaluate(OBSERVE)
+        f.stop_connector(connector)
+        check(f'{name}: navigation button shows reconnecting',
+              wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='reconnecting'", 30))
+        frozen = page.evaluate("!!document.querySelector('.xterm') && !document.querySelector('[data-testid=connection-workspace]')")
+        check(f'{name}: workspace and terminal stay on screen while reconnecting', frozen)
+        connector = f.start_connector(state)
+        check(f'{name}: reconnects by itself',
+              wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 60))
+        seen = page.evaluate("({...window.__seen, kept: document.querySelector('.app-shell')?.__kept === true})")
+        check(f'{name}: the same workspace is kept, with no status page or banner in between',
+              seen['kept'] and not seen['statusPage'] and not seen['banner'] and not seen['terminalGone'], str(seen))
+        check(f'{name}: button went connected, reconnecting, connected', seen['links'] == ['connected', 'reconnecting', 'connected'], str(seen['links']))
+        check(f'{name}: terminal accepts input again after reconnecting', shell(page, 'echo $((5000+432))', '5432', timeout=30))
+
+        # Long outage: after the grace period the status page takes over, without stale terminals.
+        f.stop_connector(connector)
+        check(f'{name}: a long outage returns to the connection status page',
+              wait_for(page, f"!!document.querySelector('{STATUS_PAGE}') && !document.querySelector('.xterm')", 45))
+        connector = f.start_connector(state)
+        check(f'{name}: the workspace returns when the computer is back',
+              wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 90))
+        check(f'{name}: terminal accepts input after the outage', shell(page, 'echo $((6000+543))', '6543', timeout=30))
+        check(f'{name}: no page errors', not page.errors, '; '.join(page.errors[:3]))
+    finally:
+        context.close()
+    return connector
+
+
+def run(f, playwright, browser):
+    f.start_core()
+    f.start_relay()
+    state = f.root / 'connector-a'
+    connector = f.start_connector(state)
+    connector = scenario(f, browser, 'phone', state, connector, **playwright.devices['Pixel 7'])
+    scenario(f, browser, 'desktop', state, connector, viewport={'width': 1280, 'height': 800})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, default=PROJECT / 'target/release/herdr-webapp')
+    parser.add_argument('--keep', action='store_true', help='keep the private fixture directory for inspection')
+    args = parser.parse_args()
+    root = Path(tempfile.mkdtemp(prefix='herdr-reconnect-e2e-'))
+    root.chmod(0o700)
+    fixture = Fixture(args.binary.resolve(), root)
+    started = time.time()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='chrome', headless=True, args=['--disable-features=WebRtcHideLocalIpsWithMdns'])
+            try:
+                run(fixture, playwright, browser)
+            finally:
+                browser.close()
+    finally:
+        fixture.close()
+        if args.keep:
+            print(f'Kept PRIVATE fixture: {root}', file=sys.stderr)
+        else:
+            shutil.rmtree(root, ignore_errors=True)
+    if base.failures:
+        print(f'RELAY RECONNECT E2E FAILED: {len(base.failures)} check(s): ' + '; '.join(base.failures))
+        return 1
+    print(f'ALL RELAY RECONNECT E2E CHECKS PASSED in {time.time() - started:.0f}s (isolated Core, headless phone and desktop Chrome)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
