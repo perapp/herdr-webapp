@@ -1275,6 +1275,7 @@ dialog .muted {
 .attachment-status.error {
   color:var(--error);
 }
+.terminal-attachments .share-pane-button,
 .terminal-attachments .agent-commands-button {
   display:flex;
   align-items:center;

@@ -35,7 +35,7 @@
   import { screenText } from './lib/terminalText';
   import { canReadClipboard, writeClipboard } from './lib/clipboard';
 
-  let { address, title, reported = 'unreported', active, onfocus, compact = false, showKeys = false, visible = true, holdGrid = false, agent, program }: { address: string; title: string; reported?: string; active: boolean; onfocus: () => void; compact?: boolean; showKeys?: boolean; visible?: boolean; holdGrid?: boolean; agent?: AgentKind; program?: ProgramAppearance } = $props();
+  let { address, title, reported = 'unreported', active, onfocus, compact = false, showKeys = false, visible = true, holdGrid = false, agent, program, onshare }: { address: string; title: string; reported?: string; active: boolean; onfocus: () => void; compact?: boolean; showKeys?: boolean; visible?: boolean; holdGrid?: boolean; agent?: AgentKind; program?: ProgramAppearance; onshare?: () => void } = $props();
   let host: HTMLDivElement;
   let status = $state('Connecting');
   let detail = $state('Connecting to the terminal.');
@@ -622,6 +622,24 @@
         class:error={!!uploadError}
         class="attachment-status"
         role={uploadError ? 'alert' : 'status'}>{uploadError || uploadStatus}</span>
+      {#if onshare}<button
+        class="share-pane-button"
+        aria-label="Share pane"
+        title="Share pane · public read-only link or QR code"
+        aria-haspopup="dialog"
+        onpointerdown={event => event.preventDefault()}
+        onclick={() => onshare()}>
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg>
+      </button>{/if}
       {#if agent}<button
         class="agent-commands-button"
         aria-label="Agent commands"

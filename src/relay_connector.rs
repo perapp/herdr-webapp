@@ -802,6 +802,13 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
     } else {
         None
     };
+    // The launcher restarted us for an update: say so where the user is looking.
+    if let (Some(card), Ok(note)) = (&dashboard, std::env::var("HERDR_CONNECTOR_UPDATE_NOTE")) {
+        let note: String = note.chars().take(200).collect();
+        if !note.trim().is_empty() {
+            card.log(&note);
+        }
+    }
     background.spawn(pairing_lifecycle(
         pairings.clone(),
         endpoint.root_url(),

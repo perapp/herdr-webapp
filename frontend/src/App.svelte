@@ -73,6 +73,11 @@
     dismissActions(); closeNavigation();
     sharing = { terminal, title };
   }
+  function shareTerminalPane(terminal: string, title: string) {
+    if (!terminal || !ready) return;
+    dismissActions(); closeNavigation();
+    sharing = { terminal, title };
+  }
   function shareCurrent() {
     if (!selected || !tab || !activePane) return;
     sharePane(activePane, selected.document.on, paneTitle(activePane, selected.document.on, snapshot.terminals, Math.max(0, visiblePanes(tab.root).findIndex(pane => pane.id === activePane.id))));
@@ -572,6 +577,7 @@
                   holdGrid={terminalPrefs.holdGrid && keyboardOpen}
                   showKeys={kept.active && showKeys}
                   focus={(id) => { if (kept.active) view.focused[tabKey] = id; }}
+                  share={shareTerminalPane}
                   selectStack={selectStack}/>
               </div>
             {/each}
@@ -586,6 +592,7 @@
                 stacks={view.stacks}
                 {showKeys}
                 focus={(id) => view.focused[tabKey] = id}
+                share={shareTerminalPane}
                 selectStack={selectStack}/>
             {/key}
           {/if}

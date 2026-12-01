@@ -185,6 +185,7 @@ signal.signal(signal.SIGTERM, finish)
 signal.signal(signal.SIGINT, finish)
 event('start')
 events.with_suffix('.control').write_text(os.environ.get('HERDR_CONNECTOR_CONTROL_SOCKET', ''))
+events.with_suffix('.note').write_text(os.environ.get('HERDR_CONNECTOR_UPDATE_NOTE', ''))
 state = pathlib.Path(sys.argv[sys.argv.index('--state-dir') + 1])
 pair = state / 'pairing-test'
 if not pair.exists():
@@ -304,8 +305,11 @@ while True:
         self.publish('1.1.0')
         self.assertTrue(self.downloading.wait(3))
         self.assertNotIn('stop 1.0.0', self.log())
+        self.assertEqual(self.events.with_suffix('.note').read_text(), '')
         self.hold.set()
         self.wait_ready('1.1.0')
+        # The restarted connector is told what happened, for its own dashboard log.
+        self.assertEqual(self.events.with_suffix('.note').read_text(), 'Updated from 1.0.0 to this version automatically.')
         self.publish('1.2.0')
         self.wait_ready('1.2.0')
         self.assertEqual(len(list((self.root / 'cache').glob('*/client-*'))), 2)
@@ -316,6 +320,11 @@ while True:
         eventually(lambda: 'stop 1.2.0' in self.log())
         self.assertEqual(list((self.root / 'state').glob('*/.ready-*')), [])
         self.assertEqual(list((self.root / 'cache').glob('*/.download-*')), [])
+        # Each restart is announced on stderr, for scrollback and redirected logs.
+        announced = child.stderr.read().decode()
+        self.assertRegex(announced, r'\d\d:\d\d:\d\d  Herdr Web: new version 1\.1\.0 found; restarting the connector from 1\.0\.0\.')
+        self.assertIn('Herdr Web: now running 1.1.0.', announced)
+        self.assertIn('new version 1.2.0 found; restarting the connector from 1.1.0.', announced)
 
     def test_failed_readiness_rolls_back_exact_child(self):
         for behavior in ('exit', 'timeout', 'pid', 'mode', 'symlink'):
@@ -328,8 +337,10 @@ while True:
                 eventually(lambda: self.log().count('start 1.0.0') > before)
                 self.assertIsNone(child.poll())
                 self.assertNotIn('stop ' + release + ' ' + str(os.getpid()), self.log())
+                eventually(lambda: self.events.with_suffix('.note').read_text() == 'Update to ' + release + ' did not start; this previous version was restored.')
                 child.terminate()
                 child.wait(5)
+                self.assertIn('Herdr Web: version ' + release + ' did not start; restoring 1.0.0.', child.stderr.read().decode())
                 self.publish('1.0.0')
 
     def test_startup_upgrade_failure_restores_cached_release(self):

@@ -187,6 +187,20 @@ def keyboard_and_scrolling(playwright, browser, url):
     after = first()
     check('a flick keeps gliding after the finger lifts', before - middle >= 10 and middle - after >= 10, f'{before} {middle} {after}')
     check('a fling settles exactly on a row', phone.js(f"document.querySelector('{VIS} .xterm-screen').style.transform") == '')
+    # Share pane from the keyboard row: left of the agent commands (⚡) and attach buttons.
+    phone.keyboard(True)
+    page.wait_for_selector(f'{VIS} .terminal-attachments .share-pane-button')
+    order = phone.js(f"""[...document.querySelectorAll('{VIS} .terminal-attachments button')].map(b => b.className.split(' ')[0])""")
+    share_at = order.index('share-pane-button') if 'share-pane-button' in order else -1
+    check('the keyboard row has a share button left of commands and attach', share_at >= 0
+          and all(share_at < order.index(name) for name in ('agent-commands-button', 'attach-image') if name in order)
+          and phone.js(f"document.querySelector('{VIS} .share-pane-button').getBoundingClientRect().height >= 43.5"), order)
+    page.locator(f'{VIS} .share-pane-button').tap()
+    page.wait_for_selector('[data-testid="share-dialog"][open] [data-testid="create-share"]', timeout=10000)
+    check('it opens Share pane for this pane', page.locator('[data-testid="share-dialog"] h2').inner_text().strip() != '')
+    page.click('[aria-label="Close sharing"]')
+    page.wait_for_selector('[data-testid="share-dialog"]', state='detached')
+    phone.keyboard(False)
     check('no page errors (keyboard and scrolling)', not phone.errors, phone.errors[:2])
     phone.close()
 

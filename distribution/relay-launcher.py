@@ -466,6 +466,15 @@ def probe(path, expected, flag='--version'):
         child.stdout.close()
 
 
+def announce(message):
+    """One timestamped stderr line. Only call while no connector dashboard owns the terminal."""
+    print(time.strftime('%H:%M:%S', time.gmtime()) + '  ' + message, file=sys.stderr, flush=True)
+
+
+def release_label(asset):
+    return asset['version'] + (' (' + asset['revision'][:7] + ')' if asset.get('channel') == 'main' else '')
+
+
 def release_identity(asset):
     return asset['version'] + ('-' + asset['revision'] if asset.get('channel') == 'main' else '')
 
@@ -646,7 +655,8 @@ class Supervisor:
         # Interrupt a blocked download/readiness wait, then clean up in run's finally.
         raise KeyboardInterrupt()
 
-    def start(self, path, release):
+    def start(self, path, release, note=None):
+        """note: one line for the new connector's own log, as its dashboard hides stderr."""
         if isinstance(release, str):  # Stable API compatibility for existing callers.
             release = {'version': release}
         probe_release(path, release)
@@ -659,6 +669,9 @@ class Supervisor:
                 env['HERDR_CONNECTOR_CONTROL_SOCKET'] = self.control.path
             else:
                 env.pop('HERDR_CONNECTOR_CONTROL_SOCKET', None)
+            env.pop('HERDR_CONNECTOR_UPDATE_NOTE', None)
+            if note:
+                env['HERDR_CONNECTOR_UPDATE_NOTE'] = note
             self.child = subprocess.Popen([str(path), 'connect-relay', '--relay-url', self.relay,
                                            '--state-dir', str(self.state), '--ready-file', ready], env=env)
             until = time.monotonic() + self.args.ready_timeout
@@ -761,9 +774,11 @@ class Supervisor:
                 if not saved or release_identity(saved) == release_identity(asset):
                     raise
                 self.failed.add(release_identity(asset))
+                announce('Herdr Web: version ' + release_label(asset) + ' did not start; restoring ' + release_label(saved) + '.')
+                note = 'Update to ' + release_label(asset) + ' did not start; this previous version was restored.'
                 asset = saved
                 candidate = install(self.client, self.cache, saved)
-                self.start(candidate, saved)
+                self.start(candidate, saved, note=note)
             self.current = candidate
             self.control.asset = asset
             if asset.get('revision'):
@@ -789,15 +804,23 @@ class Supervisor:
                     self.control.pending = None
                 if pending:
                     candidate, update = pending
+                    before = getattr(self, 'child_version', None) or release_label(asset)
                     stop(self.child)
+                    # The old dashboard has left the screen: these lines stay in the
+                    # terminal's scrollback and in redirected logs.
+                    announce('Herdr Web: new version ' + release_label(update) + ' found; restarting the connector from ' + before
+                             + '. Browsers reconnect by themselves.')
                     try:
-                        self.start(candidate, update)
+                        self.start(candidate, update, note='Updated from ' + before + ' to this version automatically.')
                     except Error:
                         self.failed.add(release_identity(update))
+                        announce('Herdr Web: version ' + release_label(update) + ' did not start; restoring ' + before + '.')
                         rollback = install(self.client, self.cache, asset)
-                        self.start(rollback, asset)
+                        self.start(rollback, asset, note='Update to ' + release_label(update) + ' did not start; this previous version was restored.')
                         self.control.finish(message='Connector update failed; restored previous verified connector. Check and retry.')
                     else:
+                        if not sys.stderr.isatty():  # A terminal shows it in the new dashboard instead.
+                            announce('Herdr Web: now running ' + self.child_version + '.')
                         self.previous, self.current = self.current, candidate
                         asset = update
                         self.save(asset)
