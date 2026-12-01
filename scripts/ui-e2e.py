@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import struct
@@ -373,7 +374,7 @@ def fetch(url):
         return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read().decode()
 
 
-def sharing(browser, url):
+def sharing(browser, url, root):
     """Share pane: live and snapshot links, QR, the public page, and stopping."""
     context = browser.new_context(viewport={'width': 1280, 'height': 800})
     context.grant_permissions(['clipboard-read', 'clipboard-write'])
@@ -384,7 +385,8 @@ def sharing(browser, url):
     page.wait_for_selector('.terminal-host .xterm', timeout=30000)
     page.wait_for_function("document.querySelector('.terminal-detail')===null", timeout=20000)
     page.click('.terminal-host')
-    page.keyboard.type('clear; echo "SHARED-<$((6*7))>&"')
+    # Put a marker well above the viewport and a different one on the screen.
+    page.keyboard.type("clear; printf '%s\\n' \"SCROLLBACK-$((6*7))\"; seq 101 200; echo \"SHARED-<$((6*7))>&\"")
     page.keyboard.press('Enter')
     time.sleep(1.0)
 
@@ -412,6 +414,9 @@ def sharing(browser, url):
 
     status, headers, text = fetch(live + '?format=text')
     check('an agent reads the pane as plain text without signing in', status == 200 and 'SHARED-<42>&' in text and headers.get('content-type', '').startswith('text/plain'), status)
+    check('live links automatically include shell scrollback', 'SCROLLBACK-42' in text,
+          f'lines={len(text.splitlines())}, history row={"101" in text.splitlines()}, '
+          f'marker stem={"SCROLLBACK-" in text}, screen marker={"SHARED-<42>&" in text}')
     status, headers, body = fetch(live)
     policy = headers.get('content-security-policy', '')
     check('the public page is escaped, sandboxed and never cached', status == 200 and 'SHARED-&lt;42&gt;&amp;' in body and 'SHARED-<42>' not in body
@@ -428,6 +433,7 @@ def sharing(browser, url):
     viewer.on('requestfailed', lambda request: viewer_errors.append('request failed: ' + (request.failure or '')[:120]))
     viewer.goto(live)
     frozen.goto(snapshot)
+    check('snapshots automatically include shell scrollback', 'SCROLLBACK-42' in frozen.inner_text('#text'))
     check('the page shows the pane and says it is live', 'SHARED-<42>&' in viewer.inner_text('#text') and viewer.inner_text('#kind') == 'Live')
     check('the page cannot reach the application origin', viewer.evaluate("(() => { try { localStorage.length; return false } catch { return origin === 'null' } })()"))
     page.click('.terminal-host')
@@ -447,6 +453,38 @@ def sharing(browser, url):
     frozen.reload()
     check('a snapshot does not change', 'SHARED-<42>&' in frozen.inner_text('#text') and 'LATER-42' not in frozen.inner_text('#text') and frozen.inner_text('#kind') == 'Snapshot')
     check('a reader cannot type into the pane', viewer.locator('input, textarea, [contenteditable]').count() == 0)
+
+    ready = root / 'share-tui-ready'
+    page.keyboard.type(' '.join(map(shlex.quote, [sys.executable, str(PROJECT / 'scripts/fixtures/share-tui.py'), str(ready)])))
+    page.keyboard.press('Enter')
+    deadline = time.monotonic() + 10
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not ready.exists():
+        raise RuntimeError('The disposable full-screen transcript did not start.')
+    tui_snapshot = create('snapshot')
+    page.click('[aria-label="Close sharing"]')
+    tui_live = create('live')
+    page.click('[aria-label="Close sharing"]')
+    scrollback = 'FIRST TRANSCRIPT ENTRY'
+    check('snapshots automatically include full-screen history', scrollback in fetch(tui_snapshot + '?format=text')[2])
+    viewer.goto(tui_live)
+    check('live links automatically include full-screen history', scrollback in viewer.inner_text('#text'))
+    page.click('.terminal-host')
+    page.keyboard.press('x')
+    check('full-screen redraw keeps history on the live page', shows('#text', 'UPDATED SCREEN')
+          and scrollback in viewer.inner_text('#text'))
+    check('full-screen updates do not alter the snapshot', 'UPDATED SCREEN' not in fetch(tui_snapshot + '?format=text')[2])
+    page.keyboard.press('q')
+
+    # Remove the TUI links before checking revocation of the two shell links.
+    page.click('.workspace-menu summary')
+    page.click('.workspace-menu-items button:has-text("Share pane")')
+    for count in (3, 2):
+        page.locator('[data-testid="stop-share"]').last.click()
+        page.wait_for_function(f"document.querySelectorAll('[data-testid=share-link]').length === {count}")
+    page.click('[aria-label="Close sharing"]')
+    viewer.goto(live)
 
     page.click('.workspace-menu summary')
     page.click('.workspace-menu-items button:has-text("Share pane")')
@@ -492,7 +530,7 @@ def main():
                     keyboard_and_scrolling(playwright, browser, url)
                     selection_attach_and_settings(playwright, browser, url, image)
                     desktop(browser, url)
-                    sharing(browser, url)
+                    sharing(browser, url, root)
                 finally:
                     browser.close()
         finally:

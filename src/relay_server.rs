@@ -37,8 +37,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
-/// Reading a full-screen program's history can take a few seconds.
-const SHARE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Needs to cover Core's history capture and restoration (up to ~25 seconds).
+const SHARE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_SHARE_REQUESTS: usize = 256;
 const MAX_SHARE_REQUESTS_PER_COMPUTER: usize = 16;
 

@@ -45,8 +45,8 @@ const TOKEN_BYTES: usize = 24;
 const TOKEN_LEN: usize = 32;
 /// Several viewers of one live link share a read.
 const FRESH: Duration = Duration::from_millis(900);
-/// Reading a full-screen program's history scrolls it. Do that once, then
-/// follow only its screen and look again for ordinary scrollback this often.
+/// Reconstructing alternate-screen history briefly scrolls the owner's pane.
+/// Keep that capture while following the screen; only try to rebuild it this often.
 const SCREEN_ONLY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,12 +67,58 @@ struct Entry {
     seen: Option<Seen>,
     #[serde(skip)]
     screen_only: Option<Instant>,
+    #[serde(skip)]
+    refreshing: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Clone)]
 struct Seen {
     at: Instant,
     text: String,
+    /// A captured transcript ends with the original screen. Keep it intact:
+    /// without a reliable overlap after redraw/reflow, trimming can lose history.
+    stitched: Option<std::sync::Arc<str>>,
     updated: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    History,
+    Stitched,
+    Screen,
+}
+
+impl Seen {
+    fn refresh(previous: Option<&Self>, text: String, kind: ReadKind) -> Self {
+        let stitched = match kind {
+            ReadKind::History => None,
+            ReadKind::Stitched => Some(std::sync::Arc::<str>::from(text.as_str())),
+            ReadKind::Screen => previous.and_then(|seen| seen.stitched.clone()),
+        };
+        let text = match (&stitched, kind) {
+            (Some(capture), ReadKind::Screen) if capture.as_ref() == text || text.is_empty() => {
+                capture.to_string()
+            }
+            (Some(capture), ReadKind::Screen)
+                if capture
+                    .strip_suffix(text.as_str())
+                    .is_some_and(|head| head.ends_with('\n')) =>
+            {
+                capture.to_string()
+            }
+            (Some(capture), ReadKind::Screen) => {
+                bound(&format!("{capture}\n\n── Current screen ──\n{text}"))
+            }
+            _ => text,
+        };
+        Self {
+            at: Instant::now(),
+            updated: previous
+                .filter(|seen| seen.text == text)
+                .map_or_else(now, |seen| seen.updated),
+            text,
+            stitched,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -212,15 +258,19 @@ impl Shares {
         json!({"supported":unsupported.is_none(),"reason":unsupported,"limit":MAX_SHARES,
             "shares":entries.iter().map(|e| self.describe(e)).collect::<Vec<_>>()})
     }
-    async fn read(core: &Core, terminal: &str, lines: usize) -> Result<(String, bool)> {
+    async fn read(core: &Core, terminal: &str, lines: usize) -> Result<(String, ReadKind)> {
         let result = core
             .call("terminal.read", json!({"terminal":terminal,"lines":lines}))
             .await?;
         let text = result["text"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("unreadable pane"))?;
-        // Anything but plain scrollback means a full-screen program answered.
-        Ok((bound(text), lines > 0 && result["how"] != "history"))
+        let kind = match result["how"].as_str() {
+            Some("history") => ReadKind::History,
+            Some("stitched") => ReadKind::Stitched,
+            _ => ReadKind::Screen,
+        };
+        Ok((bound(text), kind))
     }
     pub async fn create(
         &self,
@@ -242,7 +292,7 @@ impl Shares {
             ));
         }
         // Core errors may contain paths or terminal text. Never reflect them.
-        let (text, full_screen) = Self::read(core, terminal, HISTORY).await.map_err(|_| {
+        let (text, kind) = Self::read(core, terminal, HISTORY).await.map_err(|_| {
             error(
                 StatusCode::BAD_GATEWAY,
                 "This pane could not be read. Check that it is still open and try again.",
@@ -258,12 +308,9 @@ impl Shares {
             created,
             updated: created,
             text: (!live).then(|| text.clone()),
-            seen: live.then(|| Seen {
-                at: Instant::now(),
-                text,
-                updated: created,
-            }),
-            screen_only: (live && full_screen).then(|| Instant::now() + SCREEN_ONLY),
+            seen: live.then(|| Seen::refresh(None, text, kind)),
+            screen_only: (live && kind != ReadKind::History).then(|| Instant::now() + SCREEN_ONLY),
+            refreshing: Default::default(),
         };
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= MAX_SHARES {
@@ -316,8 +363,22 @@ impl Shares {
             }
             found
         };
-        let Some(entry) = found else {
+        let Some(mut entry) = found else {
             return Public::Missing;
+        };
+        // Coalesce readers so simultaneous polls cannot queue more scroll probes
+        // or replace a freshly stitched transcript with an older screen read.
+        let refreshing = entry.refreshing.clone();
+        let _refresh = if entry.text.is_none() {
+            let guard = refreshing.lock().await;
+            let entries = self.entries.lock().unwrap();
+            let Some(current) = entries.iter().find(|e| e.id == entry.id) else {
+                return Public::Missing;
+            };
+            entry = current.clone();
+            Some(guard)
+        } else {
+            None
         };
         let mut page = Page {
             title: entry.title.clone(),
@@ -340,27 +401,19 @@ impl Shares {
             let read =
                 Self::read(core, &entry.terminal, if screen_only { 0 } else { HISTORY }).await;
             let mut entries = self.entries.lock().unwrap();
-            let current = entries.iter_mut().find(|e| e.id == entry.id);
+            let Some(current) = entries.iter_mut().find(|e| e.id == entry.id) else {
+                return Public::Missing;
+            };
             match read {
-                Ok((text, full_screen)) => {
-                    let previous = entry.seen.as_ref();
-                    page.updated = match previous {
-                        Some(seen) if seen.text == text => seen.updated,
-                        _ => now(),
-                    };
-                    if let Some(current) = current {
-                        current.seen = Some(Seen {
-                            at: Instant::now(),
-                            text: text.clone(),
-                            updated: page.updated,
-                        });
-                        if full_screen {
-                            current.screen_only = Some(Instant::now() + SCREEN_ONLY);
-                        } else if !screen_only {
-                            current.screen_only = None;
-                        }
+                Ok((text, kind)) => {
+                    let seen = Seen::refresh(entry.seen.as_ref(), text, kind);
+                    page.updated = seen.updated;
+                    page.text.clone_from(&seen.text);
+                    current.seen = Some(seen);
+                    if !screen_only {
+                        current.screen_only =
+                            (kind != ReadKind::History).then(|| Instant::now() + SCREEN_ONLY);
                     }
-                    page.text = text;
                 }
                 Err(_) => {
                     // The pane was closed, or Core is away: keep what was last shown.
@@ -686,9 +739,108 @@ mod tests {
             text: Some(text.into()),
             seen: None,
             screen_only: None,
+            refreshing: Default::default(),
         });
         shares.save(&entries).unwrap();
         token
+    }
+
+    #[tokio::test]
+    async fn live_history_survives_screen_reads_and_failed_reconstruction() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let core = Core::new(path);
+        let shares = store(dir.path());
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(io);
+            for (method, lines, result) in [
+                ("hello", 0, json!({"generation":1})),
+                (
+                    "terminal.read",
+                    HISTORY,
+                    json!({"how":"stitched","text":"old message\noriginal screen"}),
+                ),
+                (
+                    "terminal.read",
+                    0,
+                    json!({"how":"screen","text":"original screen"}),
+                ),
+                (
+                    "terminal.read",
+                    0,
+                    json!({"how":"screen","text":"redrawn screen"}),
+                ),
+                (
+                    "terminal.read",
+                    HISTORY,
+                    json!({"how":"screen","text":"busy screen","why":"working"}),
+                ),
+                (
+                    "terminal.read",
+                    HISTORY,
+                    json!({"how":"stitched","text":"old message\nnew message\ncurrent screen"}),
+                ),
+                (
+                    "terminal.read",
+                    HISTORY,
+                    json!({"how":"history","text":"shell history\nshell prompt"}),
+                ),
+            ] {
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                if method == "terminal.read" {
+                    assert_eq!(request["params"]["lines"], lines);
+                }
+                let response = json!({"id":request["id"],"result":result});
+                io.get_mut()
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let share = shares.create(&core, "t1", "agent", true).await.unwrap();
+        let token = share["share"]["path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("share/")
+            .unwrap();
+        for (retry_history, expected) in [
+            (false, "old message\noriginal screen"),
+            (
+                false,
+                "old message\noriginal screen\n\n── Current screen ──\nredrawn screen",
+            ),
+            (
+                true,
+                "old message\noriginal screen\n\n── Current screen ──\nbusy screen",
+            ),
+            (true, "old message\nnew message\ncurrent screen"),
+            (true, "shell history\nshell prompt"),
+        ] {
+            {
+                let mut entries = shares.entries.lock().unwrap();
+                let entry = &mut entries[0];
+                entry.seen.as_mut().unwrap().at = Instant::now() - FRESH;
+                if retry_history {
+                    entry.screen_only = Some(Instant::now());
+                }
+            }
+            let Public::Page(page) = shares.public(&core, token, None).await else {
+                panic!("expected a page");
+            };
+            assert_eq!(page.text, expected);
+            assert!(matches!(
+                shares.public(&core, token, Some(&page.rev)).await,
+                Public::Unchanged
+            ));
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -756,6 +908,7 @@ mod tests {
             entries[0].seen = Some(Seen {
                 at: Instant::now() - Duration::from_secs(5),
                 text: "last words".into(),
+                stitched: None,
                 updated: 9,
             });
         }

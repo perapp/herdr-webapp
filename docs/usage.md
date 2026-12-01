@@ -156,10 +156,14 @@ What to know before sharing:
   while its connector is running, and LAN links only while the server runs and
   from where its address is reachable. The relay stores nothing, but it does see
   the shared text pass through, unlike your own end-to-end encrypted session.
-- Text only, without colours. Shells include up to 2000 lines of scrollback. A
-  full-screen program (an editor, some agents) is read once including its
-  history, which briefly scrolls it; a live link then follows only its screen.
-  At most 256 KiB of text and 32 links per computer.
+- Both link types automatically include available scrollback as plain text, up
+  to 2,000 lines of history and 256 KiB of text. For full-screen apps, including
+  agents in alternate-screen mode, Core tries to read history by briefly
+  scrolling the app and then restoring its position. If the app is busy or
+  cannot be scrolled, you may get only the current screen. Live links keep the
+  last captured history in memory, show the latest screen, and try to refresh
+  the history about every five minutes while being read. At most 32 links per
+  computer.
 - Not available with enterprise (Okta) sign-in, where all access is a signed-in
   owner. An older relay or connector says that it needs updating.
 

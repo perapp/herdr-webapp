@@ -75,7 +75,7 @@
     {:else}
       {#if unsupported}<p class="notice" role="alert">{unsupported}</p>
       {:else}
-        <p>Anyone with the link can read this pane’s text in a browser or with an agent, without signing in. They cannot type, and they see no other pane.</p>
+        <p>Anyone with the link can read this pane’s text, including available scrollback, without signing in. They cannot type or see any other pane.</p>
         <fieldset disabled={busy}>
           <legend>Link type</legend>
           <label><input type="radio" name="share-kind" value="live" bind:group={kind} /><span><strong>Live</strong><small>Follows the pane while {host}.</small></span></label>
