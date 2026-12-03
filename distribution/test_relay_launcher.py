@@ -60,7 +60,26 @@ class TargetDetectionTests(unittest.TestCase):
                 self.assertEqual(launcher.target(), expected)
                 self.assertEqual(prepare.native_target(), expected)
         self.assertEqual(set(prepare.TARGETS), set(launcher.STABLE_TARGETS))
-        self.assertEqual(len(launcher.TARGETS), 3)  # MAIN must not expand.
+        # MAIN: static musl Linux and Apple Silicon, plus GNU from older relays.
+        self.assertEqual(set(launcher.TARGETS), {'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
+                                                 'aarch64-apple-darwin', 'x86_64-unknown-linux-gnu',
+                                                 'aarch64-unknown-linux-gnu'})
+
+    def test_linux_prefers_static_musl_whatever_the_glibc(self):
+        cases = [
+            ('Linux', 'x86_64', 'glibc', 8, ('x86_64-unknown-linux-musl', 'x86_64-unknown-linux-gnu')),
+            ('Linux', 'aarch64', 'glibc', 8, ('aarch64-unknown-linux-musl', 'aarch64-unknown-linux-gnu')),
+            ('Linux', 'aarch64', 'musl', 8, ('aarch64-unknown-linux-musl',)),
+            ('Linux', 'armv7l', 'glibc', 4, ('armv7-unknown-linux-gnueabihf',)),
+            ('Darwin', 'arm64', '', 8, ('aarch64-apple-darwin',)),
+        ]
+        for system, machine, libc, pointer, expected in cases:
+            with self.subTest(system=system, machine=machine, libc=libc), \
+                    patch.object(launcher.platform, 'system', return_value=system), \
+                    patch.object(launcher.platform, 'machine', return_value=machine), \
+                    patch.object(launcher.platform, 'libc_ver', return_value=(libc, '2.34')), \
+                    patch.object(launcher.struct, 'calcsize', return_value=pointer):
+                self.assertEqual(launcher.targets(), expected)
 
     def test_unknown_libc_musl_loader_and_unsupported_platforms(self):
         for libc, loaders, expected in [('', [], None), ('', [Path('/lib/ld-musl-x86_64.so.1')], 'x86_64-unknown-linux-musl'), ('uClibc', [], None)]:
@@ -148,6 +167,17 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(main_unsupported=wanted):
                 with self.assertRaisesRegex(launcher.Incompatible, 'does not support this platform'):
                     launcher.Client(self.url + '/main', 1).manifest(wanted)
+
+    def test_main_picks_musl_and_falls_back_to_gnu_on_older_relays(self):
+        preferred = ('aarch64-unknown-linux-musl', 'aarch64-unknown-linux-gnu')
+        for published, chosen in [(launcher.TARGETS, preferred[0]),
+                                  (('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin'), preferred[1])]:
+            with self.subTest(published=len(published)):
+                self.publish('1.0.0', revision='a' * 40)
+                source = self.manifest['assets'][0]
+                self.manifest['assets'] = [dict(source, target=t, url='/main/client/' + 'a' * 40 + '/' + t + '/herdr-webapp')
+                                           for t in published]
+                self.assertEqual(launcher.Client(self.url + '/main', 1).manifest(preferred)['target'], chosen)
 
     def cleanup_children(self):
         self.hold.set()
@@ -254,6 +284,15 @@ while True:
             with self.assertRaises(launcher.Error):
                 launcher.probe_release(binary, asset)
             self.assertEqual(log.read_text().splitlines(), ['--package-version'])
+
+    def test_failed_probe_reports_the_clients_own_error(self):
+        binary = self.root / 'old-glibc'
+        binary.write_text('#!/bin/sh\nprintf "%s\\n" "binary: version \\`GLIBC_2.39\x27 not found" "second line" >&2\nexit 1\n')
+        binary.chmod(0o700)
+        with patch.object(launcher.platform, 'libc_ver', return_value=('glibc', '2.34')):
+            with self.assertRaises(launcher.Error) as caught:
+                launcher.probe(binary, '0.0.8')
+        self.assertEqual(str(caught.exception), "client cannot start: binary: version `GLIBC_2.39' not found (this system has glibc 2.34)")
 
     def control(self, action, **kwargs):
         path = self.events.with_suffix('.control').read_text()

@@ -229,9 +229,25 @@ class PublisherTests(unittest.TestCase):
         with patch.object(ci.platform, 'system', return_value='Darwin'), patch.object(ci.platform, 'machine', return_value='x86_64'):
             with self.assertRaises(ci.InvalidBuild):
                 ci.native(ci.TARGETS[2])
-        with patch.object(ci.platform, 'system', return_value='Linux'), patch.object(ci.platform, 'machine', return_value='aarch64'), patch.object(ci.platform, 'libc_ver', return_value=('musl', '1')):
+        with patch.object(ci.platform, 'system', return_value='Linux'), patch.object(ci.platform, 'machine', return_value='x86_64'):
             with self.assertRaises(ci.InvalidBuild):
                 ci.native(ci.TARGETS[1])
+        # Static musl is built on the GNU runner: the host libc does not matter.
+        with patch.object(ci.platform, 'system', return_value='Linux'), patch.object(ci.platform, 'machine', return_value='aarch64'), patch.object(ci.platform, 'libc_ver', return_value=('glibc', '2.39')):
+            ci.native(ci.TARGETS[1])
+
+    def test_linux_build_must_be_static(self):
+        data = bytearray(executable(ci.TARGETS[0]) + bytes(112))
+        struct.pack_into('<Q', data, 32, 64)
+        struct.pack_into('<HH', data, 54, 56, 2)
+        struct.pack_into('<I', data, 64, 1)  # PT_LOAD
+        ci.binary_identity(bytes(data), ci.TARGETS[0])
+        struct.pack_into('<I', data, 120, 3)  # PT_INTERP: dynamically linked
+        with self.assertRaises(ci.InvalidBuild):
+            ci.binary_identity(bytes(data), ci.TARGETS[0])
+        struct.pack_into('<HH', data, 54, 56, 9)  # headers past the end of the file
+        with self.assertRaises(ci.InvalidBuild):
+            ci.binary_identity(bytes(data), ci.TARGETS[0])
 
 
 class LedgerTests(unittest.TestCase):
@@ -264,6 +280,19 @@ class LedgerTests(unittest.TestCase):
         next_candidate = ('b' * 40, 'c' * 64)
         newer = self.update(seeded, self.publication, self.manifest, next_candidate)
         self.assertEqual(json.loads(newer)['revisions'], {REVISION: self.candidate[1], 'b' * 40: 'c' * 64})
+
+    def test_current_gnu_publication_upgrades_to_musl(self):
+        legacy = json.loads(self.manifest)
+        for asset, target in zip(legacy['assets'], ci.LEGACY_TARGETS):
+            asset['target'] = target
+            asset['url'] = f'/main/client/{REVISION}/{target}/herdr-webapp'
+        legacy = ci.json_bytes(legacy)
+        legacy_digest = hashlib.sha256(legacy).hexdigest()
+        publication = ci.json_bytes(dict(json.loads(self.publication), manifestSha256=legacy_digest))
+        with self.assertRaises(ci.InvalidBuild):  # Never as a new candidate.
+            ci.publication_manifest(publication, legacy)
+        ledger = json.loads(self.update(None, publication, legacy, ('b' * 40, 'c' * 64)))
+        self.assertEqual(ledger['revisions'], {REVISION: legacy_digest, 'b' * 40: 'c' * 64})
 
     def test_same_and_historical_revision_changes_rejected(self):
         for revision in (REVISION, 'b' * 40):
@@ -377,7 +406,8 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(text.count('target: ' + target), 1)
         for runner in ('ubuntu-22.04', 'ubuntu-24.04-arm', 'macos-15'):
             self.assertIn('runner: ' + runner, text)
-        for required in ('make check', 'make release', 'scripts/test_main_ci.py',
+        for required in ('make check', "cargo build --release --locked --target '${{ matrix.target }}'",
+                         'musl-gcc', "rustup target add '${{ matrix.target }}'", 'scripts/test_main_ci.py',
                          'scripts/main-ci.py host', 'scripts/main-ci.py stamp', 'scripts/main-ci.py assemble',
                          'HERDR_BUILD_REVISION: ${{ github.sha }}', 'needs: native',
                          'actions/upload-artifact@v4', 'retention-days: 1', 'compression-level: 0', 'overwrite: true',

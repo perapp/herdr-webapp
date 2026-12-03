@@ -18,10 +18,17 @@ link grants full trusted-user shell access; do not share it. Main and stable
 have separate identity/pairing state, browser preferences and connector caches.
 Stopping a connector does not stop Core or its terminals.
 
-The CI catalog provides GNU/Linux x86-64, GNU/Linux ARM64 and Apple Silicon macOS
-connectors. Each binary is built and tested on its target architecture before
-publication. Check the workflow's runner OS for system-library compatibility;
-a GNU target name alone does not promise support for every older glibc system.
+The CI catalog provides static musl Linux x86-64 and ARM64 (like Herdr Core:
+no glibc minimum) and Apple Silicon macOS connectors. Each binary is built and
+tested on its target architecture before publication; the publisher rejects a
+Linux executable that needs a program interpreter (that is, is not static).
+
+Revisions published before the musl switch named GNU Linux targets. Managers
+still accept those for retained revisions and local source builds, but a
+manager from before the switch accepts **only** the GNU set: it rejects the
+musl catalog and keeps serving its current revision. Redeploy the relay entry
+executable with this manager to resume main updates. Launchers on older relays
+fall back to the GNU build.
 Unsupported targets fail explicitly, never silently substitute stable.
 
 ## Self-hosting

@@ -46,7 +46,11 @@ class ReleaseCITests(unittest.TestCase):
         self.assertEqual(len(rows), 8)
         main = (ci.ROOT / '.github/workflows/main.yml').read_text()
         self.assertEqual(main.count('          - target:'), 3)
-        for target in EXPECTED - {'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin'}:
+        for target in ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'aarch64-apple-darwin'):
+            self.assertIn('          - target: ' + target, main)
+        # GNU names appear only as the CI hosts that build static musl.
+        for target in EXPECTED - {'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'aarch64-apple-darwin',
+                                  'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'}:
             self.assertNotIn(target, main)
         workflow = (ci.ROOT / '.github/workflows/release.yml').read_text()
         self.assertIn('fromJSON(needs.verify.outputs.matrix)', workflow)

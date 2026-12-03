@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Private, opt-in main supervisor (Python 3.11+, POSIX).
 
-Default CI mode anonymously downloads the complete three-target catalog from a
+Default CI mode anonymously downloads the complete three-target catalog (static
+musl Linux x86-64/ARM64, Apple Silicon macOS) from a
 configured trusted HTTPS publisher. Its publication descriptor binds exact
 manifest bytes, revision, repository and workflow; this is trusted Pages HTTPS
 provenance, NOT cryptographic attestation. No Git/GitHub/build tools or tokens
@@ -58,7 +59,10 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 SEMVER = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
 MAX_BINARY = 128 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
-TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"}
+# CI publishes static musl Linux builds, like Herdr Core: no host glibc minimum.
+TARGETS = {"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"}
+# Revisions published before the musl switch stay valid in the local cache.
+LEGACY_TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"}
 HEX256 = re.compile(r"[0-9a-f]{64}\Z")
 MAX_WORKSPACE = 6 * 1024**3
 MIN_FREE_BYTES = 2 * 1024**3
@@ -132,7 +136,7 @@ def validate_manifest(manifest, sha, complete=False):
     seen, total = set(), 0
     for asset in manifest["assets"]:
         if (not isinstance(asset, dict) or set(asset) != {"target", "url", "size", "sha256"}
-                or not isinstance(asset["target"], str) or asset["target"] not in TARGETS
+                or not isinstance(asset["target"], str) or asset["target"] not in TARGETS | LEGACY_TARGETS
                 or asset["target"] in seen
                 or asset["url"] != f'/main/client/{sha}/{asset["target"]}/herdr-webapp'
                 or type(asset["size"]) is not int or not 0 < asset["size"] <= MAX_BINARY
@@ -140,7 +144,7 @@ def validate_manifest(manifest, sha, complete=False):
             raise Failure("invalid_catalog")
         seen.add(asset["target"])
         total += asset["size"]
-    if total > MAX_TOTAL or (seen != TARGETS if complete else seen not in (TARGETS, {native_target()})):
+    if total > MAX_TOTAL or (seen != TARGETS if complete else seen not in (TARGETS, LEGACY_TARGETS, {native_target()})):
         raise Failure("invalid_catalog")
 
 
@@ -162,7 +166,24 @@ def digest(path):
     return h.hexdigest()
 
 
+def host_asset(manifest):
+    """The catalog's executable this host runs: static musl first, then GNU."""
+    arch = {("Linux", "x86_64"): "x86_64", ("Linux", "aarch64"): "aarch64"}.get((platform.system(), platform.machine()))
+    if arch:
+        wanted = [arch + "-unknown-linux-musl"]
+        if platform.libc_ver()[0] == "glibc":
+            wanted.append(arch + "-unknown-linux-gnu")
+    else:
+        wanted = ["aarch64-apple-darwin"] if (platform.system(), platform.machine()) == ("Darwin", "arm64") else []
+    for target in wanted:
+        for asset in manifest["assets"]:
+            if asset["target"] == target:
+                return asset
+    raise Failure("unsupported_host")
+
+
 def native_target():
+    """Target of a local source build (the host toolchain), not of CI downloads."""
     key = (platform.system(), platform.machine())
     targets = {("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
                ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
@@ -524,7 +545,7 @@ class Manager:
                 f.flush()
                 os.fsync(f.fileno())
             self.status("verifying", sha)
-            binary = catalog / sha / native_target() / "herdr-webapp"
+            binary = catalog / sha / host_asset(self.manifest)["target"] / "herdr-webapp"
             if self.command([str(binary), "--build-revision"], timeout=10, capture=True) != sha:
                 raise Failure("revision_mismatch")
             if self.command([str(binary), "--package-version"], timeout=10, capture=True, legacy_version=True) != "herdr-webapp " + self.manifest["version"]:
@@ -652,7 +673,7 @@ class Manager:
         guard(catalog, directory=True)
         manifest = read_json(catalog / "manifest.json")
         validate_manifest(manifest, sha)
-        target = native_target()
+        target = host_asset(manifest)["target"]
         for entry in manifest["assets"]:
             guard(catalog / sha, directory=True)
             guard(catalog / sha / entry["target"], directory=True)
@@ -736,7 +757,7 @@ class Manager:
         _, body = get("/main/client/manifest.json")
         if json.loads(body) != manifest:
             raise Failure("catalog_mismatch")
-        asset = next(a for a in manifest["assets"] if a["target"] == native_target())
+        asset = host_asset(manifest)
         _, binary = get(asset["url"], MAX_BINARY)
         if len(binary) != asset["size"] or hashlib.sha256(binary).hexdigest() != asset["sha256"]:
             raise Failure("download_mismatch")

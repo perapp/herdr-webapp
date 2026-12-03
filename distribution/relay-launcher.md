@@ -5,9 +5,13 @@ Requires Python **3.9+**, curl, and a stable target: GNU Linux
 x86-64/arm64/armv7/i686, musl Linux x86-64/arm64, or Intel/Apple Silicon macOS.
 Detection uses Python pointer width to select 32-bit userspace on a 64-bit kernel;
 unknown libc is rejected unless a musl loader is detected. Windows is unsupported.
+On x86-64/arm64 Linux the launcher prefers the static musl build, which runs
+whatever the glibc, and falls back to GNU when the relay offers only that.
 Older stable releases still provide only GNU Linux x86-64/arm64 and Apple Silicon
-macOS. MAIN remains limited to those original three; broader stable detection
-does not imply MAIN availability.
+macOS. MAIN publishes static musl Linux x86-64/arm64 and Apple Silicon macOS
+(GNU on relays from before that switch); broader stable detection does not imply
+MAIN availability. When a downloaded connector cannot start, the launcher
+reports its first error line and the local glibc version.
 The connector remains a per-relay cached executable. When local Core is missing,
 the hosted launcher and release installer now install **stable, generation-1 Core**
 through its official installer; selecting `/main/run` does not select a development

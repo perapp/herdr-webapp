@@ -220,11 +220,14 @@ PROTOCOL = 1
 MAX_MANIFEST = 128 * 1024
 MAX_BINARY = 256 * 1024 * 1024
 REVISION = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
-# MAIN remains a separate three-target publication channel.
-TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin')
-STABLE_TARGETS = TARGETS + ('armv7-unknown-linux-gnueabihf', 'i686-unknown-linux-gnu',
-                           'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
-                           'x86_64-apple-darwin')
+# MAIN publishes static musl Linux (like Herdr Core) and Apple Silicon builds.
+# Its GNU names belong to relays still serving catalogs from before that switch.
+TARGETS = ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'aarch64-apple-darwin',
+           'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
+STABLE_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin',
+                  'armv7-unknown-linux-gnueabihf', 'i686-unknown-linux-gnu',
+                  'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
+                  'x86_64-apple-darwin')
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
 
 
@@ -296,6 +299,19 @@ def target():
         if candidate in STABLE_TARGETS:
             return candidate
     raise Error('unsupported platform (supported GNU/musl Linux or 64-bit macOS required)')
+
+
+def targets():
+    """Preferred artifacts: static musl runs on any x86-64/ARM64 Linux, whatever its glibc."""
+    native = target()
+    if native in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
+        return (native.replace('-gnu', '-musl'), native)
+    return (native,)
+
+
+def glibc_note():
+    libc, release = platform.libc_ver()
+    return ' (this system has glibc ' + release + ')' if libc == 'glibc' and re.fullmatch(r'[0-9.]{1,16}', release) else ''
 
 
 def private_dir(path):
@@ -380,7 +396,9 @@ class Client:
         return size, digest.hexdigest()
 
     def manifest(self, wanted):
+        """wanted: one target, or several in order of preference."""
         import io
+        wanted = (wanted,) if isinstance(wanted, str) else tuple(wanted)
         output = io.BytesIO()
         self.stream(self.base + '/client/manifest.json', MAX_MANIFEST, output)
         try:
@@ -404,9 +422,11 @@ class Client:
                     expected_path = '/main/client/' + data['revision'] + '/' + item['target'] + '/herdr-webapp'
                     if item.get('url') != expected_path or not isinstance(item.get('sha256'), str) or not re.fullmatch('[0-9a-f]{64}', item['sha256']) or type(item.get('size')) is not int or not 0 < item['size'] <= MAX_BINARY:
                         raise Error('invalid main artifact')
-                if wanted not in seen:
-                    raise Incompatible('main channel does not support this platform; available targets: ' + (', '.join(sorted(seen)) or '(none)'))
-            matches = [a for a in assets if isinstance(a, dict) and a.get('target') == wanted]
+                if not seen & set(wanted):
+                    raise Incompatible('main channel does not support this platform (' + wanted[0] + '); available targets: ' + (', '.join(sorted(seen)) or '(none)'))
+            present = {a.get('target') for a in assets if isinstance(a, dict)}
+            choice = next((t for t in wanted if t in present), wanted[0])
+            matches = [a for a in assets if isinstance(a, dict) and a.get('target') == choice]
             if len(matches) != 1:
                 raise Error('no unique artifact for this platform')
             a = matches[0]
@@ -435,9 +455,21 @@ def digest_file(path):
     return size, digest.hexdigest()
 
 
+def first_line(data):
+    """A failed client's first stderr line, bounded and printable, for diagnostics."""
+    line = data.decode('utf-8', 'replace').strip().splitlines()[:1]
+    line = ''.join(c if c.isprintable() else '?' for c in (line[0] if line else ''))
+    return line[:200] + ('...' if len(line) > 200 else '')
+
+
 def probe(path, expected, flag='--version'):
-    child = subprocess.Popen([str(path), flag], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    errors = tempfile.TemporaryFile()
+    try:
+        child = subprocess.Popen([str(path), flag], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=errors)
+    except OSError as error:
+        errors.close()
+        raise Error('client cannot start: ' + (error.strerror or 'execution failed') + glibc_note()) from None
     try:
         text = bytearray()
         until = time.monotonic() + 5
@@ -459,11 +491,16 @@ def probe(path, expected, flag='--version'):
             raise Error('client version probe timed out') from None
         if child.returncode == 2 and flag == '--package-version':
             raise UnsupportedOption('legacy client has no package-version option')
-        if child.returncode != 0 or text.strip() != (('herdr-webapp ' if flag in ('--version', '--package-version') else '') + expected).encode():
+        if child.returncode != 0:
+            errors.seek(0)
+            detail = first_line(errors.read(4096))
+            raise Error('client cannot start: ' + (detail or 'exit status ' + str(child.returncode)) + glibc_note())
+        if text.strip() != (('herdr-webapp ' if flag in ('--version', '--package-version') else '') + expected).encode():
             raise Error('client version probe mismatch')
     finally:
         stop(child)
         child.stdout.close()
+        errors.close()
 
 
 def announce(message):
@@ -491,7 +528,9 @@ def probe_release(path, asset):
 
 
 def install(client, cache, asset):
-    path = cache / ('client-' + release_identity(asset))
+    # The target is part of the name: a relay can offer a release as GNU and musl.
+    target = asset.get('target')
+    path = cache / ('client-' + release_identity(asset) + ('-' + target if isinstance(target, str) and re.fullmatch(r'[a-z0-9_-]{1,64}', target) else ''))
     expected = (asset['size'], asset['sha256'])
     if path.exists() or path.is_symlink():
         if digest_file(path) != expected:
@@ -593,7 +632,7 @@ class UpdateControl:
 
     def check(self):
         try:
-            candidate = self.owner.client.manifest(target())
+            candidate = self.owner.client.manifest(targets())
             changed = release_identity(candidate) != release_identity(self.asset) if self.owner.client.base else version(candidate['version']) > version(self.asset['version'])
             with self.lock:
                 self.candidate = candidate if changed else None
@@ -753,7 +792,7 @@ class Supervisor:
                 pass
             except (KeyError, TypeError):
                 raise Error('invalid saved release') from None
-            wanted = target()
+            wanted = targets()
             # A cached healthy release can start when the relay is briefly unavailable.
             try:
                 asset = self.client.manifest(wanted)
@@ -878,7 +917,10 @@ def main():
         print('Herdr Web is already running for this relay on this computer. '
               'Use that one, or stop it with Ctrl+C in its terminal before starting another.', file=sys.stderr)
         return 1
-    except (Error, OSError, ValueError):
+    except Error as error:
+        print('Relay launcher failed: ' + str(error) + '.', file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
         print('Relay launcher failed. Check relay compatibility, connectivity and private cache/state permissions.', file=sys.stderr)
         return 1
     if code < 0:

@@ -54,16 +54,24 @@ if [ "$system" = Linux ]; then
   libc_version=$(getconf GNU_LIBC_VERSION 2>/dev/null || :)
   case "$libc_version" in
     'glibc '*)
-      python3 - "$libc_version" <<'PYLIBC'
+      # GNU builds need glibc 2.35+. Older 64-bit systems get the static musl
+      # build, which runs whatever the glibc (as Herdr Core does).
+      if python3 - "$libc_version" <<'PYLIBC'
 import re, sys
 match = re.fullmatch(r'glibc ([0-9]+)\.([0-9]+)(?:\.[0-9]+)?', sys.argv[1])
-if not match or tuple(map(int, match.groups())) < (2, 35):
-    raise SystemExit('herdr-webapp: GNU Linux builds require glibc 2.35 or newer (Ubuntu 22.04 baseline)')
+sys.exit(0 if match and tuple(map(int, match.groups())) >= (2, 35) else 1)
 PYLIBC
-      case "$arch" in
-        armv7) target=armv7-unknown-linux-gnueabihf ;;
-        *) target=$arch-unknown-linux-gnu ;;
-      esac
+      then
+        case "$arch" in
+          armv7) target=armv7-unknown-linux-gnueabihf ;;
+          *) target=$arch-unknown-linux-gnu ;;
+        esac
+      else
+        case "$arch" in
+          x86_64|aarch64) target=$arch-unknown-linux-musl ;;
+          *) fail "GNU Linux builds require glibc 2.35 or newer (found $libc_version); no static build exists for $arch" ;;
+        esac
+      fi
       ;;
     *)
       libc_description=$(ldd --version 2>&1 || :)

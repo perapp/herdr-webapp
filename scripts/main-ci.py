@@ -21,7 +21,10 @@ import tempfile
 import time
 import tomllib
 
-TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin')
+# Linux ships static musl, like Herdr Core: it runs regardless of the host glibc.
+TARGETS = ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'aarch64-apple-darwin')
+# Publications before the musl switch; still valid as the current Pages history.
+LEGACY_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin')
 REPOSITORY = 'perapp/herdr-webapp'
 WORKFLOW = '.github/workflows/main.yml'
 PUBLIC_BASE = 'https://perapp.github.io/herdr-webapp'
@@ -95,8 +98,6 @@ def load_json(path):
 def native(target):
     require(target in HOSTS, 'unsupported target')
     require((platform.system(), platform.machine().lower()) == HOSTS[target], 'runner is not the requested native ISA')
-    if platform.system() == 'Linux':
-        require(platform.libc_ver()[0] == 'glibc', 'GNU build requires glibc')
 
 
 def binary_identity(data, target):
@@ -104,6 +105,11 @@ def binary_identity(data, target):
         require(len(data) >= 64 and data[:7] == b'\x7fELF\x02\x01\x01', 'expected little-endian 64-bit ELF')
         require(struct.unpack_from('<H', data, 18)[0] == (62 if target == TARGETS[0] else 183), 'ELF ISA mismatch')
         require(struct.unpack_from('<H', data, 16)[0] in (2, 3), 'ELF is not executable')
+        # Static: no program interpreter (PT_INTERP), so no host libc is needed.
+        offset, size, count = struct.unpack_from('<Q', data, 32)[0], *struct.unpack_from('<HH', data, 54)
+        require(count == 0 or (size >= 4 and offset + size * count <= len(data)), 'invalid ELF program headers')
+        require(all(struct.unpack_from('<I', data, offset + size * i)[0] != 3 for i in range(count)),
+                'Linux build must be static (no ELF interpreter)')
     else:
         require(len(data) >= 32 and data[:4] == b'\xcf\xfa\xed\xfe', 'expected thin 64-bit Mach-O')
         require(struct.unpack_from('<I', data, 4)[0] == 0x0100000C, 'Mach-O ISA mismatch')
@@ -193,7 +199,7 @@ def digest(value):
     require(isinstance(value, str) and DIGEST.fullmatch(value), 'invalid SHA256 digest')
 
 
-def publication_manifest(publication_bytes, manifest_bytes):
+def publication_manifest(publication_bytes, manifest_bytes, accepted=(TARGETS,)):
     publication = decode_json(publication_bytes)
     require(type(publication) is dict and set(publication) == {
         'schemaVersion', 'repository', 'branch', 'revision', 'workflow', 'runId', 'manifestSha256'},
@@ -213,17 +219,18 @@ def publication_manifest(publication_bytes, manifest_bytes):
             and manifest['channel'] == 'main' and manifest['revision'] == publication['revision'],
             'invalid manifest identity')
     assets = manifest['assets']
-    require(type(assets) is list and len(assets) == len(TARGETS), 'incomplete catalog')
+    require(type(assets) is list, 'incomplete catalog')
     seen, total = set(), 0
     for asset in assets:
         require(type(asset) is dict and set(asset) == {'target', 'url', 'size', 'sha256'}, 'invalid asset schema')
         target = asset['target']
-        require(isinstance(target, str) and target in TARGETS and target not in seen, 'invalid catalog target')
+        require(isinstance(target, str) and target not in seen, 'invalid catalog target')
         seen.add(target)
         require(asset['url'] == f'/main/client/{publication["revision"]}/{target}/herdr-webapp', 'invalid asset URL')
         require(type(asset['size']) is int and 0 < asset['size'] <= MAX_FILE, 'invalid asset size')
         total += asset['size']
         digest(asset['sha256'])
+    require(any(seen == set(targets) for targets in accepted), 'incomplete catalog')
     require(total <= MAX_TOTAL, 'catalog exceeds size bound')
     return publication['revision'], publication['manifestSha256']
 
@@ -280,7 +287,8 @@ def updated_ledger(candidate, ledger_bytes, publication_bytes, manifest_bytes):
         require(ledger_bytes is None and manifest_bytes is None, 'existing history missing publication')
     else:
         require(manifest_bytes is not None, 'publication missing manifest')
-        current_revision, current_digest = publication_manifest(publication_bytes, manifest_bytes)
+        current_revision, current_digest = publication_manifest(publication_bytes, manifest_bytes,
+                                                                (TARGETS, LEGACY_TARGETS))
         if ledger_bytes is None:
             revisions[current_revision] = current_digest
         else:

@@ -283,13 +283,16 @@ pub fn router(service: Option<Arc<MainService>>) -> Router {
         .route("/main/{*path}", any(proxy))
         .with_state(ProxyState(service))
 }
-// Main-channel builds intentionally publish only these three native targets.
-// Stable release support is broader; never imply its extra artifacts exist here.
+// Main-channel builds publish static musl Linux and Apple Silicon executables;
+// earlier revisions (still retained) used GNU Linux. Stable release support is
+// broader; never imply its extra artifacts exist here.
 fn main_client_target(target: &str) -> bool {
     [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
-        "aarch64-apple-darwin",
     ]
     .contains(&target)
 }
@@ -483,6 +486,8 @@ mod tests {
             [
                 "x86_64-unknown-linux-gnu",
                 "aarch64-unknown-linux-gnu",
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl",
                 "aarch64-apple-darwin",
             ]
         );

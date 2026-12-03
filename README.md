@@ -28,7 +28,7 @@ complete verified builds every five minutes. The launcher checks for updates
 every 30 seconds and installs them by itself: the latest release on stable, the
 latest main commit on main.
 
-Main Linux builds require glibc 2.35+ (x86-64) or 2.39+ (ARM64). See the
+Main Linux builds are static musl, like Herdr Core, so they run on any glibc. See the
 [usage guide](docs/usage.md#use-the-main-branch) for details and source builds.
 
 **Share pane…** in a pane's menu makes a public read-only link (live or snapshot,

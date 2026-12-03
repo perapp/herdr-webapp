@@ -22,10 +22,14 @@ use std::{
     sync::Arc,
 };
 
-const TARGETS: [&str; 3] = [
+// CI publishes static musl Linux and Apple Silicon builds. GNU names remain for
+// revisions published before that switch and for the manager's local builds.
+const TARGETS: [&str; 5] = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "aarch64-apple-darwin",
 ];
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;

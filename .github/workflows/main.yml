@@ -14,11 +14,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          # Linux ships static musl (like Herdr Core), so the runner's glibc
+          # sets no minimum for users; checks still run on the GNU host.
+          - target: x86_64-unknown-linux-musl
+            host: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
+            host: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
+            host: aarch64-apple-darwin
             runner: macos-15
     # Official standard runner labels (not large/premium runners):
     # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
@@ -51,7 +56,16 @@ jobs:
         run: |
           rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
           rustup default 1.90.0
-          test "$(rustc -vV | sed -n 's/^host: //p')" = '${{ matrix.target }}'
+          rustup target add '${{ matrix.target }}'
+          test "$(rustc -vV | sed -n 's/^host: //p')" = '${{ matrix.host }}'
+      - name: musl C toolchain for the static Linux build
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y musl-tools perl
+          cc_key=$(printf '%s' '${{ matrix.target }}' | tr '-' '_')
+          linker_key=$(printf '%s' '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')
+          printf 'CC_%s=musl-gcc\nCARGO_TARGET_%s_LINKER=musl-gcc\n' "$cc_key" "$linker_key" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           # Registry/toolchain cache only; no large debug/release target caches.
@@ -72,11 +86,12 @@ jobs:
         run: |
           make check
           python3 -B scripts/test_main_ci.py
-          make release
+          make frontend
+          cargo build --release --locked --target '${{ matrix.target }}'
       - name: Execute and stamp this native binary
         run: |
-          # Cargo hard-links its output to target/release/deps; isolate a copy.
-          cp target/release/herdr-webapp native-build
+          # Cargo hard-links its output to target/<target>/release/deps; isolate a copy.
+          cp 'target/${{ matrix.target }}/release/herdr-webapp' native-build
           chmod 700 native-build
           python3 -B scripts/main-ci.py stamp \
             --target '${{ matrix.target }}' \
@@ -184,8 +199,8 @@ jobs:
         with:
           script: |
             const names = new Set([
-              'main-native-x86_64-unknown-linux-gnu',
-              'main-native-aarch64-unknown-linux-gnu',
+              'main-native-x86_64-unknown-linux-musl',
+              'main-native-aarch64-unknown-linux-musl',
               'main-native-aarch64-apple-darwin'
             ]);
             try {

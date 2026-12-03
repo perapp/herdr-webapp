@@ -197,10 +197,13 @@ the displayed draft-discard warning to decide when to reload. Pairing/preference
 input and uploads are never replayed and the phone keyboard is not opened.
 Tabs opened before this feature need one manual refresh to install it.
 
-Hosted main supports GNU/Linux x86-64 (Ubuntu 22.04 / glibc 2.35+), GNU/Linux
-ARM64 (Ubuntu 24.04 / glibc 2.39+) and Apple Silicon macOS (built/tested on the
-standard macOS 15 ARM runner). There is no silent fallback to stable. Stable
-Linux release builds retain their Ubuntu 22.04 / glibc 2.35 baseline.
+Hosted main supports Linux x86-64 and ARM64 as static musl executables, like
+Herdr Core, so any glibc works (for example Amazon Linux 2023 or Alpine), and
+Apple Silicon macOS (built/tested on the standard macOS 15 ARM runner). There
+is no silent fallback to stable. Stable GNU Linux release builds retain their
+Ubuntu 22.04 / glibc 2.35 baseline; the launcher prefers a release's static musl
+build on x86-64/ARM64 Linux when the relay offers one. If a connector cannot
+start, the launcher shows the executable's own error and this system's glibc.
 
 ### Build a main connector locally (including macOS ARM64 / Linux ARM64)
 
@@ -267,7 +270,8 @@ installer selects the matching architecture and libc, verifies the release's
 SHA-256 checksum and executable version, and installs per user under
 `${XDG_DATA_HOME:-~/.local/share}/herdr-webapp`, with a CLI symlink in
 `~/.local/bin`. Ensure that directory is on `PATH`. Linux GNU builds target the
-Ubuntu 22.04 / glibc 2.35 baseline. Windows and 32-bit musl are not built.
+Ubuntu 22.04 / glibc 2.35 baseline; on older glibc, x86-64/ARM64 get the static
+musl build instead. Windows and 32-bit musl are not built.
 32-bit GNU Linux needs a separately installed compatible Herdr Core (for example
 a source build); there are no official 32-bit Core assets to auto-install.
 The release installer also prepares a missing compatible stable Core and starts

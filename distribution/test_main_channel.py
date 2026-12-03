@@ -612,7 +612,8 @@ class CITests(Tests):
     def publish(self, sha=A, edit=None):
         assets = []
         # Native deliberately last, not assets[0].
-        targets = sorted(m.TARGETS - {m.native_target()}) + [m.native_target()]
+        native = m.host_asset({"assets": [{"target": t} for t in m.TARGETS]})["target"]
+        targets = sorted(m.TARGETS - {native}) + [native]
         for target in targets:
             binary = ("#!/bin/sh\nif [ \"$1\" = --build-revision ]; then printf '%s\\n' '" + sha
                       + "'; else printf '%s\\n' 'herdr-webapp 0.0.8'; fi\n").encode()
@@ -772,6 +773,36 @@ class CITests(Tests):
 for _name in tuple(vars(Tests)):
     if _name.startswith("test_"):
         setattr(CITests, _name, None)
+
+
+class TargetTests(unittest.TestCase):
+    @staticmethod
+    def catalog(targets, sha=A):
+        return {"schemaVersion": 2, "protocolVersion": 1, "channel": "main", "version": "0.0.8", "revision": sha,
+                "assets": [{"target": t, "url": f"/main/client/{sha}/{t}/herdr-webapp", "size": 1,
+                            "sha256": "0" * 64} for t in sorted(targets)]}
+
+    def test_ci_publishes_static_musl_and_cached_gnu_revisions_stay_valid(self):
+        m.validate_manifest(self.catalog(m.TARGETS), A, complete=True)
+        with self.assertRaises(m.Failure):
+            m.validate_manifest(self.catalog(m.LEGACY_TARGETS), A, complete=True)
+        m.validate_manifest(self.catalog(m.LEGACY_TARGETS), A)
+        with self.assertRaises(m.Failure):
+            m.validate_manifest(self.catalog(m.TARGETS | {"x86_64-unknown-linux-gnu"}), A)
+
+    def test_host_runs_musl_first_and_gnu_only_on_glibc(self):
+        both = self.catalog(m.TARGETS | {"x86_64-unknown-linux-gnu"})
+        with mock.patch.object(m.platform, "system", return_value="Linux"), \
+                mock.patch.object(m.platform, "machine", return_value="x86_64"):
+            with mock.patch.object(m.platform, "libc_ver", return_value=("glibc", "2.34")):
+                self.assertEqual(m.host_asset(both)["target"], "x86_64-unknown-linux-musl")
+                self.assertEqual(m.host_asset(self.catalog(m.LEGACY_TARGETS))["target"], "x86_64-unknown-linux-gnu")
+            with mock.patch.object(m.platform, "libc_ver", return_value=("", "")):
+                with self.assertRaises(m.Failure):
+                    m.host_asset(self.catalog(m.LEGACY_TARGETS))
+        with mock.patch.object(m.platform, "system", return_value="Darwin"), \
+                mock.patch.object(m.platform, "machine", return_value="arm64"):
+            self.assertEqual(m.host_asset(both)["target"], "aarch64-apple-darwin")
 
 
 if __name__ == "__main__":

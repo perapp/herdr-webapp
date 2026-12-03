@@ -128,6 +128,9 @@ sys.exit('unexpected gh call')
             ('Linux', 'i686', 32, 'glibc 2.35', 'i686-unknown-linux-gnu'),
             ('Linux', 'x86_64', 64, 'musl', 'x86_64-unknown-linux-musl'),
             ('Linux', 'aarch64', 64, 'musl', 'aarch64-unknown-linux-musl'),
+            # Amazon Linux 2023 and similar: too old for GNU builds, so static musl.
+            ('Linux', 'x86_64', 64, 'glibc 2.34', 'x86_64-unknown-linux-musl'),
+            ('Linux', 'aarch64', 64, 'glibc 2.34', 'aarch64-unknown-linux-musl'),
             ('Darwin', 'arm64', 64, 'unknown', 'aarch64-apple-darwin'),
             ('Darwin', 'x86_64', 64, 'unknown', 'x86_64-apple-darwin'),
         ]
@@ -160,7 +163,7 @@ sys.exit('unexpected gh call')
                  ('Linux', 'x86_64', 32, 'musl', 'no published musl build'),
                  ('Linux', 'armv7l', 32, 'musl', 'no published musl build'),
                  ('Linux', 'x86_64', 64, 'unknown', 'cannot identify Linux libc'),
-                 ('Linux', 'x86_64', 64, 'glibc 2.34', 'glibc 2.35 or newer'),
+                 ('Linux', 'i686', 32, 'glibc 2.34', 'glibc 2.35 or newer'),
                  ('Darwin', 'x86_64', 32, 'unknown', 'unsupported platform'),
                  ('FreeBSD', 'x86_64', 64, 'unknown', 'unsupported platform')]
         self.tool('gh', '#!/bin/sh\nprintf "unexpected download" >&2\nexit 1\n')
