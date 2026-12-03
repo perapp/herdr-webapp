@@ -18,6 +18,10 @@ Chrome does not prove behaviour on a physical phone or across real networks.
 """
 import argparse
 import importlib.util
+import json
+import os
+import shlex
+import subprocess
 from pathlib import Path
 import shutil
 import sys
@@ -166,18 +170,81 @@ def scenario(f, browser, name, state, connector, **context_options):
     return connector
 
 
-def run(f, playwright, browser):
+def graph_scenario(f, browser, state):
+    # Register a second disposable Core through a local stand-in for SSH.
+    remote_root = f.root / 'graph-core'
+    remote_root.mkdir(mode=0o700)
+    remote_env = dev.isolated_env(remote_root, os.environ)
+    command = 'env -i ' + ' '.join(shlex.quote(f'{key}={value}') for key, value in remote_env.items()) + ' sh -c'
+
+    def remote(*args):
+        return subprocess.run([f.hc, *args], env=remote_env, cwd=remote_root,
+                              capture_output=True, timeout=20, check=True)
+
+    remote('server', 'start')
+    remote_state = f.root / 'connector-graph'
+    try:
+        f.hc_call('machine', 'add', '--via', command, '--name', 'graph-peer')
+        deadline = time.monotonic() + 15
+        while not any(machine['name'] == 'graph-peer' and machine['state'] == 'connected'
+                      for machine in json.loads(f.hc_call('machine', 'ls'))['machines']):
+            if time.monotonic() >= deadline:
+                raise RuntimeError('The disposable Core link did not connect.')
+            time.sleep(0.1)
+        f.start_connector(state)
+        local_env = f.env
+        f.env = remote_env
+        try:
+            remote_connector = f.start_connector(remote_state)
+        finally:
+            f.env = local_env
+
+        with browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True) as context:
+            page = new_page(context)
+            opened = []
+            for computer in (state, remote_state):
+                page.goto(f.pairing_url(computer))
+                page.wait_for_selector(f'{TOGGLE}[data-link=connected]', timeout=60000)
+                opened.append('/' + page.url.split('/', 3)[-1])
+            page.goto(f.origin + '/')
+            graph = page.locator('[data-testid=computer-graph]')
+            graph.locator('[data-testid=core-edge][data-link=connected]').wait_for(timeout=30000)
+            both_connected = wait_for(page, "document.querySelectorAll('[data-testid=open-computer] [data-link=connected]').length===2", 30)
+            check('connections graph shows both paired computers and one directed Core edge',
+                  both_connected and graph.locator('[data-testid=core-edge]').count() == 1
+                  and graph.locator('[data-testid=core-only-computer]').count() == 0,
+                  graph.locator('[data-link]').evaluate_all('(nodes) => nodes.map(node => node.dataset.link)'))
+            check('the graph fits a phone width', page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            dev.stop_group(remote_connector)
+            f.children.remove(remote_connector)
+            graph.get_by_role('button', name='Refresh').click(timeout=30000)
+            graph.locator(f'a[href="{opened[1]}"] [data-link=unavailable]').wait_for(timeout=30000)
+            check('an unavailable connector does not erase the still-connected native Core edge',
+                  graph.locator('[data-testid=core-edge][data-link=connected]').count() == 1)
+            graph.locator(f'a[href="{opened[0]}"]').tap()
+            check('a graph node opens its workspace',
+                  wait_for(page, f"document.querySelector('{TOGGLE}')?.dataset.link==='connected'", 60))
+    finally:
+        remote('server', 'stop')
+
+
+def run(f, playwright, browser, graph_only=False):
     f.start_core()
     f.start_relay()
     state = f.root / 'connector-a'
     connector = f.start_connector(state)
-    connector = scenario(f, browser, 'phone', state, connector, **playwright.devices['Pixel 7'])
-    scenario(f, browser, 'desktop', state, connector, viewport={'width': 1280, 'height': 800})
+    if not graph_only:
+        connector = scenario(f, browser, 'phone', state, connector, **playwright.devices['Pixel 7'])
+        connector = scenario(f, browser, 'desktop', state, connector, viewport={'width': 1280, 'height': 800})
+    # Start with a fresh connector snapshot for the new native registration.
+    f.stop_connector(connector)
+    graph_scenario(f, browser, state)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=PROJECT / 'target/release/herdr-webapp')
+    parser.add_argument('--graph-only', action='store_true', help='run only the directed-graph browser scenario')
     parser.add_argument('--keep', action='store_true', help='keep the private fixture directory for inspection')
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix='herdr-reconnect-e2e-'))
@@ -188,7 +255,7 @@ def main():
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel='chrome', headless=True, args=['--disable-features=WebRtcHideLocalIpsWithMdns'])
             try:
-                run(fixture, playwright, browser)
+                run(fixture, playwright, browser, args.graph_only)
             finally:
                 browser.close()
     finally:

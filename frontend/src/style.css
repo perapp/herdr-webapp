@@ -4,6 +4,7 @@
   font-size:var(--app-font-size,13px);
   font-synthesis:none;
   color-scheme:light;
+  --link-connected:#40a02b;
   --agent-working:#9a6700;
   --agent-blocked:#c93c2c;
   --agent-done:#2f6fe4;
@@ -713,9 +714,11 @@ aside {
   font-size:calc(12rem / 13);
   white-space:nowrap;
 }
+.graph-link[data-link=connected],
 .drawer-link[data-link=connected] {
-  color:#40a02b;
+  color:var(--link-connected);
 }
+.graph-link[data-link=reconnecting],
 .drawer-link[data-link=reconnecting] {
   color:var(--agent-working);
   animation:link-reconnecting 1s ease-in-out infinite;
@@ -1172,7 +1175,7 @@ dialog .muted {
 }
 /* Connection state lives on the navigation button instead of a separate page. */
 .navigation-toggle[data-link=connected] {
-  color:#40a02b;
+  color:var(--link-connected);
 }
 .navigation-toggle[data-link=reconnecting] {
   color:var(--agent-working);

@@ -5,10 +5,13 @@
   import { connectionRoute, connectionPath, lastComputer, rememberComputer, forgetSelection, ConnectionGeneration } from './lib/connectionRoute';
   import { forgetView } from './lib/view';
   import { forgetPaneHistory } from './lib/paneHistory';
-  import { onMount, setContext } from 'svelte';
+  import { onMount, setContext, untrack } from 'svelte';
   import { MainReload, reloadContext, trackReloadActivity } from './lib/mainReload';
   import type { ReloadState } from './lib/mainReload';
   import App from './App.svelte';
+  import ComputerGraph from './ComputerGraph.svelte';
+  import { probeComputer } from './lib/computerProbe';
+  import type { GraphStatus, Observation } from './lib/computerGraph';
   import ConnectionStatus from './ConnectionStatus.svelte';
   import SettingsDialog from './SettingsDialog.svelte';
   import UpdateProgress from './UpdateProgress.svelte';
@@ -111,12 +114,50 @@
     void ensureSignedIn(pending).then(ok => { if (ok && mounted) void resolveRoute(pending); });
   }
   async function signOut() {
-    stop(); selected = '';
+    stop(); selected = ''; graphChecks = {};
     try { await enterpriseLogout(); } catch { /* the session check below decides */ }
     account = '';
     await ensureSignedIn(null, false);
   }
+  let graphChecks = $state<Record<string, { status: GraphStatus; observed?: Observation }>>({});
+  let graphRefreshing = $state(false);
+  let graphProbe: AbortController | undefined;
+  let graphTimer: ReturnType<typeof setTimeout> | undefined;
+  function stopGraph() {
+    clearTimeout(graphTimer);
+    graphProbe?.abort(); graphProbe = undefined;
+    graphRefreshing = false;
+  }
+  async function checkGraph() {
+    if (!mounted || selected || loading || signIn || !computers.length || document.hidden) return;
+    stopGraph();
+    const probe = graphProbe = new AbortController();
+    const saved = [...computers];
+    graphRefreshing = true;
+    let index = 0;
+    async function worker() {
+      while (!probe.signal.aborted && index < saved.length) {
+        const computer = saved[index++];
+        const id = computer.machineId;
+        if (!graphChecks[id] || graphChecks[id].status !== 'connected') {
+          graphChecks[id] = { ...graphChecks[id], status: 'reconnecting' };
+        }
+        const result = await probeComputer(computer, forceTurn, enterprise, probe.signal);
+        if (!probe.signal.aborted) {
+          graphChecks[id] = { ...result, observed: result.observed ?? graphChecks[id]?.observed };
+        }
+      }
+    }
+    await Promise.all([worker(), worker()]);
+    if (probe.signal.aborted) return;
+    graphRefreshing = false;
+    graphTimer = setTimeout(() => void checkGraph(), 60_000);
+  }
+  $effect(() => {
+    if (!selected && !loading && !signIn && computers.length) untrack(() => void checkGraph());
+  });
   function stop() {
+    stopGraph();
     generation.invalidate();
     captureActivity();
     endWorkspace();
@@ -224,6 +265,7 @@
     const current = generation.guard();
     try {
       await forgetComputer(id);
+      delete graphChecks[id];
       forgetView(id); forgetPaneHistory(id); forgetSelection(id); paired?.();
       if (!mounted || !current()) return;
       history.pushState(null, '', routePath(channelPath('/')));
@@ -243,7 +285,10 @@
     mounted = true;
     const activity = trackReloadActivity(document, updater);
     captureActivity = activity.capture;
-    const foreground = () => { if (document.visibilityState === 'visible') void updater.check(); };
+    const foreground = () => {
+      if (document.hidden) stopGraph();
+      else { void updater.check(); void checkGraph(); }
+    };
     document.addEventListener('visibilitychange', foreground);
     void updater.check(); // Also catch old assets racing a newly activated mode response.
     setApplicationTransport(disconnectedTransport);
@@ -326,38 +371,15 @@
           {#if selected || connectionState.error}
             <div class="connection-actions">
               <button onclick={retry}>Retry connection</button>
-              {#if selected}<button class="quiet" onclick={showConnections}>Connections</button>{/if}
             </div>
           {/if}
         </div>
       {/if}
-      {#if selected}
-        <details class="start-details">
-          <summary>Connection help</summary>
-          <p>Keep the connector running on this computer. If access was revoked, scan a fresh QR code or open its private link to pair again.</p>
-          {#if computers.length}
-            <label for="paired-computer">Switch computer</label>
-            <select id="paired-computer" value={selected} onchange={event => choose(event.currentTarget.value)}>
-              <option value="">Choose a computer…</option>
-              {#each computers as computer (computer.machineId)}<option value={computer.machineId}>{labelComputer(computer)}</option>{/each}
-            </select>
-            <button class="quiet" onclick={forget}>Forget this computer</button>
-          {/if}
-        </details>
-      {:else if computers.length}
-        <ul class="connections" aria-label="Remembered computers" data-testid="remembered-computers">
-          {#each computers as computer (computer.machineId)}
-            <li><a
-              class="computer-link"
-              data-testid="open-computer"
-              href={routePath(connectionPath(computer.machineId))}
-              onclick={event => { if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); choose(computer.machineId); } }}>
-              <span class="terminal-prompt" aria-hidden="true">&gt;_</span>
-              <span class="computer-label"><strong>{labelComputer(computer)}</strong><span>Open terminal</span></span>
-              <span class="open-arrow" aria-hidden="true">→</span>
-            </a></li>
-          {/each}
-        </ul>
+      {#if computers.length}
+        <ComputerGraph computers={computers.map(computer => ({
+          id: computer.machineId, name: labelComputer(computer), href: routePath(connectionPath(computer.machineId)),
+          status: graphChecks[computer.machineId]?.status ?? 'unknown', observed: graphChecks[computer.machineId]?.observed,
+        }))} {choose} refresh={() => void checkGraph()} refreshing={graphRefreshing}/>
       {/if}
       {#snippet setup()}
         <div class="setup-content" data-testid="computer-setup">
@@ -411,15 +433,6 @@
   .channel-label { padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: .75rem; }
   .login-card h1 { font-size: 1.8rem; line-height: 1.15; letter-spacing: -.035em; margin: 0 0 9px; font-weight: 600; }
   .start-intro { color: var(--muted); margin-bottom: 22px; }
-  .connections { list-style: none; margin: 0 0 18px; padding: 0; border-top: 1px solid var(--line); }
-  .connections li { border-bottom: 1px solid var(--line); }
-  .computer-link { display: flex; align-items: center; gap: 12px; min-height: 76px; padding: 12px 8px; color: var(--bright); text-decoration: none; border-radius: 4px; }
-  .computer-link:hover { background: var(--panel); }
-  .terminal-prompt { flex-shrink: 0; font: 600 1.15rem ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--teal); }
-  .computer-label { display: grid; gap: 4px; min-width: 0; flex: 1; }
-  .computer-label strong { font-weight: 600; }
-  .computer-label > span { color: var(--teal); font-size: .85rem; }
-  .open-arrow { color: var(--teal); flex-shrink: 0; }
   .connection-notice { border-left: 2px solid var(--teal); padding: 10px 14px; background: var(--panel); margin: 18px 0; }
   .connection-notice p { margin: 0 0 8px; }
   .connection-notice p:last-child { margin: 0; }
@@ -453,12 +466,10 @@
   .revision-update { position: fixed; z-index: 1000; top: env(safe-area-inset-top, 0px); left: 50%; transform: translateX(-50%); width: min(95%, 36rem); display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .4rem .7rem; max-height: calc(100dvh - env(safe-area-inset-top, 0px)); overflow: auto; flex-wrap: wrap; overflow-wrap: anywhere; border: 1px solid var(--muted); border-radius: .5rem; background: var(--raised); color: var(--ink); font-size: .8rem; }
   .revision-update button { min-height: 44px; flex-shrink: 0; }
   .install-command { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0; font: .9rem/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--bright); }
-  select { width: 100%; padding: .7rem; margin: .4rem 0; }
   input[type=checkbox] { display: inline-block; width: auto; min-height: 0; }
   @media (max-width: 480px) {
     .login-shell { padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); }
     .login-card { padding: 18px; margin: 0; }
     .start-heading { margin-bottom: 24px; }
-    .computer-link { gap: 10px; padding-inline: 4px; }
   }
 </style>

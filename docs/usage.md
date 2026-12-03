@@ -59,6 +59,14 @@ TURN credentials are short-lived; renewal currently makes a brief authenticated
 reconnection, not in-place ICE renegotiation. Direct sessions do not periodically
 reconnect. Physical iOS/Android keyboards require separate device validation.
 
+The relay’s **Connections** page shows remembered computers as a directed graph.
+Tap a paired computer to open it. Arrows show native Core registrations, pointing
+from the registering Core to the one it can reach; they don’t show the path your
+browser takes through the relay. The browser checks paired computers over their
+authenticated peer connections while this page is visible. An unpaired Core can
+appear on the graph, but has no direct browser link. A missed check means the
+computer couldn’t be reached from this browser, not necessarily that it is off.
+
 HTTP(S) links in terminal output open directly in the client’s browser when
 clicked/tapped, including supported OSC 8 links. There is no in-app link popup or
 remote-computer opener. Other schemes are not activated. Terminal-generated

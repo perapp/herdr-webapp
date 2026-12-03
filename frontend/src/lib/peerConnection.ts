@@ -17,7 +17,7 @@ export class PeerConnection {
   private retry: ReturnType<typeof setTimeout> | undefined;
   private attempts = 0;
   private identity: BrowserIdentity | undefined;
-  constructor(private target: PeerTarget, private update: (state: ConnectionState) => void, private forceTurn = false, private onSignalingOpen?: () => void, private enterprise = false) {}
+  constructor(private target: PeerTarget, private update: (state: ConnectionState) => void, private forceTurn = false, private onSignalingOpen?: () => void, private enterprise = false, private probe = false) {}
   start(): void { this.stopped = false; void this.connect(); }
   stop(): void { this.stopped = true; this.epoch++; clearTimeout(this.retry); this.cleanup?.(); this.cleanup = undefined; }
   private async connect(): Promise<void> {
@@ -81,13 +81,16 @@ export class PeerConnection {
         service = new PeerService(pc, control, sessionId, () => { void (async () => {
           guard();
           // Re-pairing must not erase a previously saved custom name either.
-          const previous = (await listComputers()).find(saved => saved.machineId === machineId && saved.publicKey === remoteKey) || computer;
-          guard();
-          const saved = withComputerName({ ...previous, machineId, publicKey: remoteKey, identity, version: connectorVersion }, connectorName);
-          await saveComputer(saved); guard();
-          this.target = { computer: saved }; // Capability is dropped only after authenticated control ready.
+          if (!this.probe) {
+            const previous = (await listComputers()).find(saved => saved.machineId === machineId && saved.publicKey === remoteKey) || computer;
+            guard();
+            const saved = withComputerName({ ...previous, machineId, publicKey: remoteKey, identity, version: connectorVersion }, connectorName);
+            await saveComputer(saved); guard();
+            this.target = { computer: saved }; // Drop the pairing capability after authenticated control ready.
+          }
           this.attempts = 0; clearTimeout(deadline);
           this.update({ status: 'Connected', service, version: connectorVersion, build: connectorBuild, route: this.forceTurn ? 'TURN requested' : 'Peer connection' });
+          if (this.probe) return; // The status check will close its own short-lived session.
           // A fresh authenticated epoch renews expiring TURN credentials. Never replay input.
           if (iceExpiresAt) {
             const remaining = iceExpiresAt * 1000 - Date.now();
