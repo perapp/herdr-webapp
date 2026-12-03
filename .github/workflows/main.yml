@@ -63,9 +63,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y musl-tools perl
+          # musl-gcc compiles C dependencies only. As the linker, Ubuntu 22.04's
+          # musl 1.2.2 makes a dynamic executable; Rust's self-contained musl
+          # linking makes it static-pie.
           cc_key=$(printf '%s' '${{ matrix.target }}' | tr '-' '_')
-          linker_key=$(printf '%s' '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')
-          printf 'CC_%s=musl-gcc\nCARGO_TARGET_%s_LINKER=musl-gcc\n' "$cc_key" "$linker_key" >> "$GITHUB_ENV"
+          printf 'CC_%s=musl-gcc\n' "$cc_key" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           # Registry/toolchain cache only; no large debug/release target caches.

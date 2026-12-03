@@ -113,9 +113,10 @@ jobs:
             musl)
               sudo apt-get update
               sudo apt-get install --no-install-recommends -y musl-tools perl
+              # C dependencies only: musl-gcc as the linker can make a dynamic
+              # executable; Rust's self-contained musl linking stays static.
               cc_key=$(printf '%s' "$RELEASE_TARGET" | tr '-' '_')
-              linker_key=$(printf '%s' "$RELEASE_TARGET" | tr 'a-z-' 'A-Z_')
-              printf 'CC_%s=musl-gcc\nCARGO_TARGET_%s_LINKER=musl-gcc\n' "$cc_key" "$linker_key" >> "$GITHUB_ENV"
+              printf 'CC_%s=musl-gcc\n' "$cc_key" >> "$GITHUB_ENV"
               ;;
             darwin-x86)
               # Build with the Apple SDK and execute Intel code under Rosetta.

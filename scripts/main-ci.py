@@ -351,7 +351,9 @@ def main():
         else:
             require(args.inputs is not None, 'missing artifact inputs')
             assemble(args.inputs, args.output, args.revision, version, args.run_id)
-    except (InvalidBuild, OSError, ValueError, KeyError, TypeError, http.client.HTTPException, subprocess.SubprocessError):
+    except InvalidBuild as error:  # Fixed messages: safe to show.
+        parser.exit(1, 'Main CI validation failed (' + str(error) + '); no publication activated.\n')
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException, subprocess.SubprocessError):
         parser.exit(1, 'Main CI validation failed; no publication activated.\n')
     print('Complete main CI output verified.')
 
