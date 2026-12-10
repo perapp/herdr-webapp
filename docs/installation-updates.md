@@ -82,6 +82,22 @@ executable path is executed. Duplicate/stale operations are rejected. The
 launcher’s private same-user Unix socket is inherited by its connector; details
 are in [the launcher contract](../distribution/relay-launcher.md).
 
+A Core update is bounded: an `hc update` that has not finished after 10 minutes
+is stopped, and a Core that is not seen again on the updated version within about
+2 minutes of a successful `hc update` is reported as an error. Both leave checking
+available, so the popup shows the version that is actually running instead of
+waiting indefinitely.
+
+The local webapp host's updater and the release installer share the sibling
+`<install_dir>.update-lock` directory. The webapp records its own process (PID and
+start time) inside it. A lock left behind by a kill, power loss or an interrupted
+install is reclaimed automatically at the next start or update once that process
+is provably gone; an update helper that fails before the swap releases the lock
+and leaves the previous installation in place. A lock without such a record (the
+installer's own, or one from an older release) and a lock whose owner may still be
+running are never removed automatically: stop the web server, verify no
+installer/helper is running, then remove the directory by hand.
+
 Updates can interrupt the connection briefly. The browser reconnects normally,
 never replays keystrokes or update mutations, and never opens the phone keyboard
 without a gesture. Window-local progress survives connector teardown; ambiguous

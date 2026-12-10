@@ -73,6 +73,21 @@ pub async fn handle(
     app.auth.require(&headers)?;
     app.auth.same_origin(&headers, false)?;
     body.validate()?;
+    // An edit is several Core calls (read, start or end programs, write, label).
+    // The relay drops this handler after its request timeout and a browser may
+    // simply go away; stopping halfway would leave a started shell without a
+    // pane, or ended programs still in the layout. The edit therefore runs to
+    // completion in its own task, whether or not anyone still awaits the reply.
+    tokio::spawn(async move { edit(&app, &body).await })
+        .await
+        .unwrap_or_else(|_| {
+            Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The layout edit stopped unexpectedly; its outcome is unknown. Refresh before retrying",
+            ))
+        })
+}
+async fn edit(app: &Shared, body: &Request) -> Result<Json<Value>, ApiError> {
     let read = app
         .core
         .call("doc.get", json!({"name":"herdr-app","on":body.on}))
@@ -86,19 +101,12 @@ pub async fn handle(
     };
     validate_document(&doc)?;
     if body.action.starts_with("close-") {
-        return close(&app, &body, doc).await;
+        return close(app, body, doc).await;
     }
     // Plan against a placeholder first: missing targets, invalid geometry and
     // unsupported schemas must fail BEFORE a program is started.
-    let mut plan = Plan::new(&body);
-    let mut preview = doc.clone();
-    apply(&mut preview, &body, &plan, "topology-preview")?;
-    validate_document(&preview)?;
-    if preview.to_string().len() > 1024 * 1024 {
-        return Err(unsupported(
-            "Edited layout exceeds Core's 1 MiB document limit",
-        ));
-    }
+    let mut plan = Plan::new(body);
+    place(&mut doc.clone(), body, &plan, "topology-preview")?;
     let mut terminal = None;
     if plan.creates_terminal {
         // Herdr's "follow": a new tab, pane or split starts where the pane it
@@ -107,7 +115,7 @@ pub async fn handle(
         let mut cwd = match &body.folder {
             Some(folder) => folder.clone(),
             None => {
-                let live = match follow_terminal(&doc, &body) {
+                let live = match follow_terminal(&doc, body) {
                     Some(t) => {
                         let address = match &body.on {
                             Some(machine) => format!("{machine}/{t}"),
@@ -168,35 +176,84 @@ pub async fn handle(
         terminal = Some(address);
         plan.terminal = Some(local);
     }
-    // Preview already checked the exact edit. Any subsequent failure must name
-    // the possibly orphaned program; never kill it after an ambiguous write.
-    let outcome = async {
-        apply(
-            &mut doc,
-            &body,
-            &plan,
-            plan.terminal.as_deref().unwrap_or("unused"),
-        )?;
-        validate_document(&doc)?;
-        let written = app
+    // Preview already checked the exact edit. A failure is one of two kinds:
+    // `Err(true)`: the new program is definitely not in the layout (Core refused
+    // the write as a version conflict, or the edit no longer fits the document
+    // someone else wrote meanwhile); `Err(false)`: the write's outcome is unknown
+    // (timeout, transport error, malformed reply).
+    let local = plan.terminal.clone().unwrap_or_else(|| "unused".into());
+    let mut version = body.version;
+    let mut conflicts = 0;
+    let mut outcome = place(&mut doc, body, &plan, &local).map_err(|e| (true, e));
+    while outcome.is_ok() {
+        outcome = match app
             .core
             .call(
                 "doc.set",
-                json!({"name":"herdr-app","on":body.on,"version":body.version,"value":doc}),
+                json!({"name":"herdr-app","on":body.on,"version":version,"value":doc}),
             )
             .await
-            .map_err(rpc_error)?;
-        written["version"].as_u64().ok_or_else(|| {
-            error(
-                StatusCode::BAD_GATEWAY,
-                "doc.set returned no version; write outcome unknown",
-            )
-        })
+            .map_err(rpc_error)
+        {
+            Ok(written) => match written["version"].as_u64() {
+                Some(written) => {
+                    version = written;
+                    break;
+                }
+                None => Err((
+                    false,
+                    error(
+                        StatusCode::BAD_GATEWAY,
+                        "doc.set returned no version; write outcome unknown",
+                    ),
+                )),
+            },
+            Err(e) if e.0 != StatusCode::CONFLICT => Err((false, e)),
+            // Nothing was started: the client refreshes and decides again.
+            Err(e) if terminal.is_none() || conflicts == 3 => Err((true, e)),
+            // The desktop app wrote the document while the program was starting.
+            // Like close, place the same terminal in the newer document rather
+            // than strand a running shell that no pane shows.
+            Err(_) => {
+                conflicts += 1;
+                replan(app, body, &plan, &local)
+                    .await
+                    .map(|(newer, value)| {
+                        version = newer;
+                        doc = value;
+                    })
+                    .map_err(|e| (true, e))
+            }
+        };
     }
-    .await;
-    let version = outcome.map_err(|ApiError(status, message)| {
-        error(status, match &terminal { Some(t) => format!("{message}; possible orphan terminal {t} (on {:?}); left running, not killed. Refresh document and terminals before retrying", body.on), None => message })
-    })?;
+    if let Err((unplaced, ApiError(status, message))) = outcome {
+        let Some(t) = &terminal else {
+            return Err(error(status, message));
+        };
+        // Never kill after an ambiguous write: the pane may exist.
+        if !unplaced {
+            return Err(error(
+                status,
+                format!(
+                    "{message}; possible orphan terminal {t} (on {:?}); left running, not killed. Refresh document and terminals before retrying",
+                    body.on
+                ),
+            ));
+        }
+        // Kept and unlabelled, it would run unseen forever: end what we started.
+        return Err(error(
+            status,
+            match app.core.call("terminal.kill", json!({"terminal":t})).await {
+                Err(e) if error_kind(&e).as_deref() != Some("not_found") => format!(
+                    "{message}; the layout was not changed, but orphan terminal {t} (on {:?}) could not be ended: {e}. Refresh document and terminals before retrying",
+                    body.on
+                ),
+                _ => format!(
+                    "{message}; the layout was not changed and the terminal started for it ({t}) was ended. Refresh before retrying"
+                ),
+            },
+        ));
+    }
     let mut reply = json!({"on":body.on,"version":version,"value":doc,"space":plan.space,"tab":plan.tab,"pane":plan.pane,"terminal":terminal});
     if let Some(address) = terminal {
         // keep:true is required for desktop's lost-program shell replacement.
@@ -216,6 +273,48 @@ pub async fn handle(
         }
     }
     Ok(Json(reply))
+}
+/// The exact edit Core will be asked to store, checked the way Core and the
+/// desktop app will read it.
+fn place(doc: &mut Value, r: &Request, p: &Plan, terminal: &str) -> Result<(), ApiError> {
+    apply(doc, r, p, terminal)?;
+    validate_document(doc)?;
+    if doc.to_string().len() > 1024 * 1024 {
+        return Err(unsupported(
+            "Edited layout exceeds Core's 1 MiB document limit",
+        ));
+    }
+    Ok(())
+}
+/// After a definite conflict: the same edit, same IDs and same terminal, against
+/// whatever the document is now. Every failure here leaves the layout untouched.
+async fn replan(
+    app: &Shared,
+    body: &Request,
+    plan: &Plan,
+    terminal: &str,
+) -> Result<(u64, Value), ApiError> {
+    let read = app
+        .core
+        .call("doc.get", json!({"name":"herdr-app","on":body.on}))
+        .await
+        .map_err(rpc_error)?;
+    let version = read["version"]
+        .as_u64()
+        .ok_or_else(|| unsupported("doc.get returned no valid version"))?;
+    let mut doc = if read["value"].is_null() {
+        json!({"spaces":[]})
+    } else {
+        read["value"].clone()
+    };
+    validate_document(&doc)?;
+    place(&mut doc, body, plan, terminal).map_err(|ApiError(_, message)| {
+        error(
+            StatusCode::CONFLICT,
+            format!("Layout changed while the terminal was starting: {message}"),
+        )
+    })?;
+    Ok((version, doc))
 }
 
 impl Request {
@@ -718,15 +817,14 @@ fn error_kind(e: &anyhow::Error) -> Option<String> {
         .as_str()
         .map(str::to_owned)
 }
-/// Programs end first, then the layout. A live labeled terminal without a pane
-/// would be adopted back by a running desktop (recreating a closed space); a
-/// pane whose program has ended is something the desktop also removes itself,
-/// so a conflicting write is re-planned against the newer document instead of
-/// failing after the irreversible step.
-async fn close(app: &Shared, body: &Request, mut doc: Value) -> Result<Json<Value>, ApiError> {
-    // Missing targets and non-closable panes fail before anything is ended.
-    let closed = close_apply(&mut doc, body)?;
-    validate_document(&doc)?;
+/// End every program `closed` takes out of the layout (and its unkept
+/// sub-agents) that this request has not ended yet.
+async fn end(
+    app: &Shared,
+    body: &Request,
+    closed: &Closed,
+    ended: &mut Vec<String>,
+) -> Result<(), ApiError> {
     let live = app.core.state.borrow()["terminals"].clone();
     let terminals = doomed(
         &live,
@@ -739,7 +837,10 @@ async fn close(app: &Shared, body: &Request, mut doc: Value) -> Result<Json<Valu
             })
             .collect(),
     );
-    for (i, address) in terminals.iter().enumerate() {
+    for address in terminals {
+        if ended.contains(&address) {
+            continue;
+        }
         if let Err(e) = app
             .core
             .call("terminal.kill", json!({"terminal":address}))
@@ -749,12 +850,26 @@ async fn close(app: &Shared, body: &Request, mut doc: Value) -> Result<Json<Valu
             return Err(error(
                 StatusCode::BAD_GATEWAY,
                 format!(
-                    "Could not end terminal {address} ({i} of {} already ended); the layout was not changed. Refresh before retrying: {e}",
-                    terminals.len()
+                    "Could not end terminal {address} ({} already ended); the layout was not changed. Refresh before retrying: {e}",
+                    ended.len()
                 ),
             ));
         }
+        ended.push(address);
     }
+    Ok(())
+}
+/// Programs end first, then the layout. A live labeled terminal without a pane
+/// would be adopted back by a running desktop (recreating a closed space); a
+/// pane whose program has ended is something the desktop also removes itself,
+/// so a conflicting write is re-planned against the newer document instead of
+/// failing after the irreversible step.
+async fn close(app: &Shared, body: &Request, mut doc: Value) -> Result<Json<Value>, ApiError> {
+    // Missing targets and non-closable panes fail before anything is ended.
+    let mut closed = close_apply(&mut doc, body)?;
+    validate_document(&doc)?;
+    let mut terminals = Vec::new();
+    end(app, body, &closed, &mut terminals).await?;
     let mut version = body.version;
     for _ in 0..4 {
         match app
@@ -803,12 +918,17 @@ async fn close(app: &Shared, body: &Request, mut doc: Value) -> Result<Json<Valu
         };
         validate_document(&doc)?;
         // Another client already removed the ended pane: nothing left to write.
-        if close_apply(&mut doc, body).is_err() {
+        let Ok(replanned) = close_apply(&mut doc, body) else {
             return Ok(Json(
                 json!({"on":body.on,"version":version,"value":doc,"closed":{"tab":closed.tab,"space":closed.space},"ended":terminals}),
             ));
-        }
+        };
         validate_document(&doc)?;
+        // The newer tab or space may hold a pane another client added since the
+        // first plan. This write removes it too, so its program ends first: the
+        // first plan's list alone would leave it running, labeled and paneless.
+        end(app, body, &replanned, &mut terminals).await?;
+        closed = replanned;
     }
     Err(error(
         StatusCode::CONFLICT,
@@ -1584,8 +1704,24 @@ mod tests {
         assert_eq!(follow("new-space", "t", Some("b")), None);
         assert_eq!(follow("rename-tab", "t", Some("b")), None);
     }
-    #[tokio::test]
-    async fn cas_conflict_leaves_terminal_unlabeled_and_alive() {
+    /// A scripted Core: one list of (method, reply) per expected connection, in
+    /// order. `reply` gets the request and returns `{"result":..}` or `{"error":..}`.
+    /// Anything beyond the script fails the test.
+    type Step = (&'static str, Box<dyn Fn(&Value) -> Value + Send>);
+    fn step(method: &'static str, reply: impl Fn(&Value) -> Value + Send + 'static) -> Step {
+        (method, Box::new(reply))
+    }
+    fn conflict() -> Value {
+        json!({"error":{"data":{"kind":"conflict"},"message":"changed"}})
+    }
+    fn scripted_core(
+        script: Vec<Vec<Step>>,
+    ) -> (
+        tempfile::TempDir,
+        Shared,
+        HeaderMap,
+        tokio::task::JoinHandle<()>,
+    ) {
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::UnixListener,
@@ -1594,61 +1730,43 @@ mod tests {
         let path = dir.path().join("core.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
-            let (io, _) = listener.accept().await.unwrap();
-            let mut io = BufReader::new(io);
-            for method in [
-                "hello",
-                "doc.get",
-                "terminal.get",
-                "terminal.run",
-                "doc.set",
-            ] {
-                let mut line = String::new();
-                io.read_line(&mut line).await.unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(req["method"], method);
-                let result = match method {
-                    "hello" => json!({"generation":1}),
-                    "doc.get" => json!({"version":4,"value":doc()}),
-                    "terminal.get" => {
-                        assert_eq!(req["params"]["terminal"], "t1");
-                        json!({"address":"t1","cwd":"/launch","foreground":{"cwd":"/live"}})
-                    }
-                    "terminal.run" => {
-                        // Follows the named pane's live folder, not the space's.
-                        assert_eq!(req["params"]["cwd"], "/live");
-                        assert_eq!(req["params"]["keep"], true);
-                        assert_eq!(req["params"]["no_parent"], true);
-                        assert!(req["params"].get("labels").is_none());
-                        json!({"address":"t2"})
-                    }
-                    _ => {
-                        assert_eq!(req["params"]["version"], 4);
-                        json!(null)
-                    }
-                };
-                let response = if method == "doc.set" {
-                    json!({"id":req["id"],"error":{"data":{"kind":"conflict"},"message":"changed"}})
-                } else {
-                    json!({"id":req["id"],"result":result})
-                };
-                io.get_mut()
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
+            let mut last = None;
+            for steps in script {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut io = BufReader::new(io);
+                for (method, reply) in
+                    std::iter::once(step("hello", |_| json!({"result":{"generation":1}})))
+                        .chain(steps)
+                {
+                    let mut line = String::new();
+                    io.read_line(&mut line).await.unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(req["method"], method, "{line}");
+                    let mut response = reply(&req["params"]);
+                    response["id"] = req["id"].clone();
+                    io.get_mut()
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                last = Some(io);
             }
             let mut line = String::new();
             match tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                io.read_line(&mut line),
+                last.as_mut().unwrap().read_line(&mut line),
             )
             .await
             {
-                Err(_) | Ok(Ok(0)) => {} // Core drops the connection on RPC errors.
-                other => {
-                    panic!("must not retry, label, or kill after CAS conflict: {other:?} {line}")
-                }
+                Err(_) | Ok(Ok(0)) => {}
+                other => panic!("unexpected call after the script: {other:?} {line}"),
             }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "unexpected reconnect after the script"
+            );
         });
         let app = std::sync::Arc::new(crate::App {
             updates: crate::update::Updater::development(),
@@ -1660,11 +1778,198 @@ mod tests {
             "authorization",
             format!("Bearer {}", "a".repeat(64)).parse().unwrap(),
         );
+        (dir, app, headers, server)
+    }
+    /// Up to the write of a new tab that follows pane `p` and got terminal `t2`.
+    fn create_until_write(write: impl Fn(&Value) -> Value + Send + 'static) -> Vec<Step> {
+        vec![
+            step("doc.get", |_| json!({"result":{"version":4,"value":doc()}})),
+            step("terminal.get", |p| {
+                assert_eq!(p["terminal"], "t1");
+                json!({"result":{"address":"t1","cwd":"/launch","foreground":{"cwd":"/live"}}})
+            }),
+            step("terminal.run", |p| {
+                // Follows the named pane's live folder, not the space's.
+                assert_eq!(p["cwd"], "/live");
+                assert_eq!(p["keep"], true);
+                assert_eq!(p["no_parent"], true);
+                assert!(p.get("labels").is_none());
+                json!({"result":{"address":"t2"}})
+            }),
+            step("doc.set", move |p| {
+                assert_eq!(p["version"], 4);
+                write(p)
+            }),
+        ]
+    }
+    #[tokio::test]
+    async fn create_conflict_places_the_same_terminal_in_the_newer_document() {
+        // The desktop app renamed the space while the shell was starting.
+        let mut newer = doc();
+        newer["spaces"][0]["name"] = "renamed elsewhere".into();
+        let (_dir, app, headers, server) = scripted_core(vec![
+            // Core drops the connection on RPC errors: the re-read reconnects.
+            create_until_write(|_| conflict()),
+            vec![
+                step(
+                    "doc.get",
+                    move |_| json!({"result":{"version":5,"value":newer}}),
+                ),
+                step("doc.set", |p| {
+                    assert_eq!(p["version"], 5);
+                    let space = &p["value"]["spaces"][0];
+                    assert_eq!(space["name"], "renamed elsewhere");
+                    assert_eq!(
+                        space["tabs"][1]["root"]["children"][0]["content"]["terminal"],
+                        "t2"
+                    );
+                    json!({"result":{"version":6}})
+                }),
+                step("terminal.label", |p| {
+                    assert_eq!(p["terminal"], "t2");
+                    assert_eq!(p["labels"]["herdr.space"], "s");
+                    json!({"result":{}})
+                }),
+            ],
+        ]);
+        let Json(reply) = handle(State(app), headers, Json(request("new-tab")))
+            .await
+            .unwrap();
+        assert_eq!(reply["version"], 6);
+        assert_eq!(reply["terminal"], "t2");
+        assert_eq!(reply["value"]["spaces"][0]["name"], "renamed elsewhere");
+        assert!(reply.get("warning").is_none());
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn create_conflict_that_cannot_be_placed_ends_the_new_terminal() {
+        // Once because the space is gone, once because the layout never settles.
+        for gone in [true, false] {
+            let reread = move |version: u64| {
+                vec![
+                    step("doc.get", move |_| {
+                        let value = if gone { json!({"spaces":[]}) } else { doc() };
+                        json!({"result":{"version":version,"value":value}})
+                    }),
+                    if gone {
+                        step("terminal.kill", |p| {
+                            assert_eq!(p["terminal"], "t2");
+                            json!({"result":{"address":"t2","reason":"killed"}})
+                        })
+                    } else {
+                        step("doc.set", move |p| {
+                            assert_eq!(p["version"], version);
+                            conflict()
+                        })
+                    },
+                ]
+            };
+            let mut script = vec![create_until_write(|_| conflict()), reread(5)];
+            if !gone {
+                script.extend([reread(6), reread(7)]);
+                script.push(vec![step("terminal.kill", |p| {
+                    assert_eq!(p["terminal"], "t2");
+                    // Already gone counts as ended.
+                    json!({"error":{"data":{"kind":"not_found"},"message":"no such terminal"}})
+                })]);
+            }
+            let (_dir, app, headers, server) = scripted_core(script);
+            let err = handle(State(app), headers, Json(request("new-tab")))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert!(err.1.contains("(t2) was ended"), "{}", err.1);
+            assert!(!err.1.contains("orphan"), "{}", err.1);
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn ambiguous_create_write_leaves_terminal_unlabeled_and_alive() {
+        // Not a conflict: the write may have happened. No retry, label or kill.
+        let (_dir, app, headers, server) = scripted_core(vec![create_until_write(
+            |_| json!({"error":{"data":{"kind":"internal"},"message":"storage"}}),
+        )]);
         let err = handle(State(app), headers, Json(request("new-tab")))
             .await
             .unwrap_err();
-        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
         assert!(err.1.contains("orphan terminal t2"));
+        assert!(err.1.contains("not killed"));
+        server.await.unwrap();
+        // A rename starts nothing: its conflict goes straight back to the client.
+        let (_dir, app, headers, server) = scripted_core(vec![vec![
+            step("doc.get", |_| json!({"result":{"version":4,"value":doc()}})),
+            step("doc.set", |_| conflict()),
+        ]]);
+        let err = handle(State(app), headers, Json(request("rename-tab")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(!err.1.contains("terminal"), "{}", err.1);
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn create_runs_to_completion_after_its_client_is_gone() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut steps = create_until_write(|_| json!({"result":{"version":5}}));
+        steps[2] = step("terminal.run", move |_| {
+            started_tx.send(()).unwrap();
+            json!({"result":{"address":"t2"}})
+        });
+        steps.push(step("terminal.label", |p| {
+            assert_eq!(p["terminal"], "t2");
+            json!({"result":{}})
+        }));
+        let (_dir, app, headers, server) = scripted_core(vec![steps]);
+        let client = tokio::spawn(handle(State(app), headers, Json(request("new-tab"))));
+        // What the relay's request timeout does: drop the handler once the shell
+        // exists but before its pane is written.
+        started_rx.recv().await.unwrap();
+        client.abort();
+        let _ = client.await;
+        // The scripted Core still sees the write and the labels, and nothing else.
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn replanned_close_ends_a_terminal_added_meanwhile() {
+        let mut r = close_request("close-tab", "p");
+        r.pane = None;
+        // Another client split a pane into the tab after the first read.
+        let mut newer = doc();
+        newer["spaces"][0]["tabs"][0]["root"]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"r","type":"block","content":{"terminal":"t9"}}));
+        let kill = |terminal: &'static str| {
+            step("terminal.kill", move |p| {
+                assert_eq!(p["terminal"], terminal);
+                json!({"result":{"address":terminal,"reason":"killed"}})
+            })
+        };
+        let (_dir, app, headers, server) = scripted_core(vec![
+            vec![
+                step("doc.get", |_| json!({"result":{"version":4,"value":doc()}})),
+                kill("t1"),
+                step("doc.set", |_| conflict()),
+            ],
+            vec![
+                step(
+                    "doc.get",
+                    move |_| json!({"result":{"version":5,"value":newer}}),
+                ),
+                // t1 is not ended twice; t9 ends before its pane is written away.
+                kill("t9"),
+                step("doc.set", |p| {
+                    assert_eq!(p["version"], 5);
+                    assert_eq!(p["value"]["spaces"], json!([]));
+                    json!({"result":{"version":6}})
+                }),
+            ],
+        ]);
+        let Json(reply) = handle(State(app), headers, Json(r)).await.unwrap();
+        assert_eq!(reply["version"], 6);
+        assert_eq!(reply["ended"], json!(["t1", "t9"]));
+        assert_eq!(reply["closed"], json!({"tab":true,"space":true}));
         server.await.unwrap();
     }
 }

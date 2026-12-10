@@ -109,10 +109,18 @@ Host the relay behind an HTTPS reverse proxy, without exposing a Core socket:
 python3 scripts/prepare-relay-release.py --version 0.0.8 --output /srv/herdr/catalog
 herdr-webapp serve-relay --bind 0.0.0.0 --port 8080 \
   --public-origin https://your-relay.example --release-dir /srv/herdr/catalog \
-  --turn-secret-file /private/turn-secret \
+  --trusted-proxy 127.0.0.1 --turn-secret-file /private/turn-secret \
   --turn-url 'turn:turn.your-relay.example:3478?transport=udp' \
   --turn-url 'turn:turn.your-relay.example:3478?transport=tcp'
 ```
+
+`--trusted-proxy <IP>` (repeatable) names the reverse proxy as the relay sees
+it. The relay limits connections, admissions and pending sign-ins per client
+address; behind a proxy every client arrives from the proxy's address, so
+without the option those limits are shared by everyone and one client can use
+them up. With it, the last address in the proxy's `X-Forwarded-For` is the
+client. Name only a proxy that appends to or overwrites that header, never an
+address clients can connect from themselves. IPv6 clients count per /64.
 
 Preparation requires a published matching GitHub release and authenticated
 `gh` on the preparing host only. The catalog and binary must belong to the relay
@@ -160,6 +168,11 @@ What to know before sharing:
 - Links last until you choose **Stop sharing** in the same dialog. They survive
   restarts and updates of the connector or server. `connect-relay
   --reset-pairings` also removes them; rotating the access token does not.
+- A live link belongs to the pane it was made for, not to its address. When
+  that pane is closed, or Core is reset or replaced, the link shows **Ended**
+  with the last text it had and never another pane; share the new pane again.
+  Live links created by earlier versions carry no such binding and show
+  **Ended**; snapshots are unaffected.
 - The computer that owns the pane answers every request. Hosted links work only
   while its connector is running, and LAN links only while the server runs and
   from where its address is reachable. The relay stores nothing, but it does see
@@ -333,7 +346,8 @@ hostname/IP and port; it does **not** require the browser to run on the server.
 No CORS exception is needed for a phone: requests use the address it opened.
 Sign-in errors distinguish invalid tokens (401), origin rejection (403), and
 rate limiting (429: 30 failed attempts from one address within a minute; other
-addresses are unaffected). Do not share the private QR or token when reporting an error.
+addresses are unaffected; behind a reverse proxy see `--trusted-proxy` below).
+Do not share the private QR or token when reporting an error.
 
 **In a terminal, the connection QR and LAN URL stay fixed at the top, with a
 bounded live log below.** Enlarge a small pane to see the full QR. Ctrl+C stops the
@@ -348,11 +362,12 @@ herdr-webapp --bind 0.0.0.0 --port 8001
 herdr-webapp --core-socket /run/user/1000/herdr-core/default.sock
 herdr-webapp --session development --port 9001
 herdr-webapp --token-file /private/path/auth-token
-herdr-webapp --public-origin https://herdr.example.org
+herdr-webapp --public-origin https://herdr.example.org --trusted-proxy 127.0.0.1
 ```
 
 Options also accept `HERDR_WEB_BIND`, `HERDR_WEB_PORT`, `HC_SOCKET`, `HC_SESSION`,
-`HERDR_WEB_TOKEN_FILE`, and `HERDR_WEB_PUBLIC_ORIGIN`. Socket selection follows
+`HERDR_WEB_TOKEN_FILE`, `HERDR_WEB_PUBLIC_ORIGIN`, and `HERDR_WEB_TRUSTED_PROXIES`
+(comma-separated). Socket selection follows
 explicit `--core-socket`/`HC_SOCKET`, core's `config.toml` socket setting, and then
 the session's runtime/state directory. The webapp does not start, stop, update or
 restart your core. Missing core connections are shown explicitly and retried.
@@ -369,12 +384,21 @@ Herdr.app. This is intentionally not a per-command sandbox or a multi-user syste
 
 - A random 256-bit token is generated once at
   `${XDG_STATE_HOME:-~/.local/state}/herdr-webapp/auth-token` and reused. It must be
-  a regular, user-owned, private file; symlinks and permissive modes are refused.
+  a regular, user-owned file with mode exactly `0600` and no other hard links;
+  symlinks and any other mode are refused at startup with a message naming the
+  file. That includes read-only `0400`: rotation replaces this file, so it must
+  be writable by you (`chmod 600` fixes it).
 - Scan the QR, open the private LAN sign-in URL shown above the logs, or enter
   the token on the sign-in screen. The fragment is removed before the UI starts;
   it is not sent in HTTP request URLs or saved in local storage.
 - Successful sign-in creates a random, opaque, HttpOnly, SameSite=Strict
-  session cookie with **no server-imposed expiry**. Sessions survive restarts using
+  session cookie with **no server-imposed expiry**. Opening the private link in
+  a browser that is already signed in keeps its session. At most 1,000 sessions
+  exist; one more retires the oldest, and that browser signs in again with its
+  link. The cookie is named after the port (`herdr_session_8001`, or the port of
+  `--public-origin`), so several servers on one host keep separate sign-ins; a
+  server that comes back on another port needs a new sign-in.
+  Sessions survive restarts using
   the private token filename + `.sessions` store; only hashed session IDs are stored.
   The browser receives a 400-day cookie, renewed when the app checks `/api/session`;
   browsers may cap its lifetime or clear/evict storage independently. Still-valid
@@ -412,6 +436,19 @@ Herdr.app. This is intentionally not a per-command sandbox or a multi-user syste
   HTTPS reverse proxy. Do not expose this directly to the Internet. For a proxy,
   set `--public-origin` to the exact external origin (no trailing slash); this
   also enables Secure cookies. Proxy WebSockets and SSE without buffering.
+- Behind a proxy every request comes from the proxy's address, so all clients
+  would share one failed-sign-in limit and 30 wrong tokens a minute would block
+  everyone. Name the proxy with `--trusted-proxy <IP>` (repeatable; an address
+  as this server sees it, usually `127.0.0.1` or `::1`): only then is the last
+  address in its `X-Forwarded-For` taken as the client. Use it only for a proxy
+  that appends to or overwrites that header, and never for an address clients
+  can connect from themselves. Without the option the header is ignored.
+- A connection must send a complete request head within 15 seconds, also
+  between requests on a kept-alive connection; open terminals, event streams
+  and uploads in progress are not timed. At most 512 connections are open at
+  once (fewer under a low open-files limit), and at most half of them from one
+  address; a trusted proxy is only bound by the total. Beyond the total, new
+  connections wait; beyond the per-address share they are closed.
 
 ## Initial app
 
@@ -451,7 +488,7 @@ Herdr.app. This is intentionally not a per-command sandbox or a multi-user syste
 - A native-phone-app interaction model: terminals are **interactive immediately**.
   Tap the terminal to type; no Take/Release control workflow. On phones, the
   keyboard icon reveals accessory keys for Esc, Tab, Ctrl C and arrows,
-  with an Attach image action on a second row. Reconnect automatically restores input
+  with an Attach file action on a second row. Reconnect automatically restores input
   without replaying disconnected keystrokes or opening the keyboard unprompted.
   The core arbitrates resize ownership; browser terminals follow its authoritative
   dimensions rather than fighting other clients. Explicit observer attachments
@@ -529,4 +566,4 @@ Architecture: `src/core.rs` owns persistent RPC and subscription connections;
 ### Phone behaviour
 
 Touch scrolling, gestures, key rows, text selection, Settings, agent commands
-and image attach are described in [Herdr Web on a phone](phone.md).
+and file attach are described in [Herdr Web on a phone](phone.md).

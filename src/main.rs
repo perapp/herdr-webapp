@@ -13,6 +13,8 @@ mod enterprise_connector;
 mod enterprise_grant;
 mod enterprise_oidc;
 mod enterprise_relay;
+mod forwarded;
+mod lan;
 mod main_catalog;
 mod notifications;
 mod peer_service;
@@ -216,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
                     turn_urls: options.turn_urls.clone(),
                     turn_secret,
                     turn_ttl_seconds: options.turn_ttl_seconds,
+                    trusted_proxies: config.trusted_proxies.clone(),
                     enterprise,
                     ..Default::default()
                 },
@@ -379,22 +382,8 @@ async fn main() -> anyhow::Result<()> {
         "share/".into(),
         false,
     )?);
-    let app = Arc::new(App {
-        core: core.clone(),
-        updates: updates.clone(),
-        auth: Auth::persistent_with_token_path(
-            token.clone(),
-            config.public_origin.clone(),
-            config.session_path()?,
-            token_path.clone(),
-        )?,
-    });
-    let push_owners = app
-        .auth
-        .notification_owners()
-        .map_err(|_| anyhow::anyhow!("Access storage unavailable"))?;
-    notifications.retain_owners(&push_owners).await?;
-    tokio::spawn(notifications.observe(core.notification_events.subscribe()));
+    // Bound before the session store opens: the session cookie is named after
+    // this server's port. Nothing is accepted until `serve` below.
     let listener = if let Some(port) = config.port {
         tokio::net::TcpListener::bind((config.bind, port)).await?
     } else {
@@ -414,15 +403,27 @@ async fn main() -> anyhow::Result<()> {
         })?
     };
     let address = listener.local_addr()?;
+    let app = Arc::new(App {
+        core: core.clone(),
+        updates: updates.clone(),
+        auth: Auth::persistent_with_token_path(
+            token.clone(),
+            config.public_origin.clone(),
+            config.session_path()?,
+            token_path.clone(),
+            address.port(),
+        )?
+        .trust_proxies(config.trusted_proxies.clone()),
+    });
+    let push_owners = app
+        .auth
+        .notification_owners()
+        .map_err(|_| anyhow::anyhow!("Access storage unavailable"))?;
+    notifications.retain_owners(&push_owners).await?;
+    tokio::spawn(notifications.observe(core.notification_events.subscribe()));
     updates.run_ready();
     let host = if config.bind.is_unspecified() {
-        let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        sock.connect("192.0.2.1:80").ok();
-        sock.local_addr()
-            .ok()
-            .filter(|a| !a.ip().is_unspecified())
-            .map(|a| a.ip())
-            .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))
+        lan::address()
     } else {
         config.bind
     };
@@ -511,6 +512,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(origin) = config.public_origin {
         restart_args.extend(["--public-origin".into(), origin]);
     }
+    for proxy in &config.trusted_proxies {
+        restart_args.extend(["--trusted-proxy".into(), proxy.to_string()]);
+    }
     if config.no_dashboard {
         restart_args.push("--no-dashboard".into());
     }
@@ -518,16 +522,17 @@ async fn main() -> anyhow::Result<()> {
     updates.clone().automatic();
     tokio::spawn(core.monitor());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serve = axum::serve(
+    let mut serve = Box::pin(serve(
         listener,
-        router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = stopped.await;
-    });
-    let mut serve = Box::pin(std::future::IntoFuture::into_future(serve));
+        router(app),
+        Limits::local(),
+        config.trusted_proxies.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
     tokio::select! {
-        result = &mut serve => result?,
+        _ = &mut serve => {},
         _ = tokio::signal::ctrl_c() => { let _ = stop.send(()); let _ = tokio::time::timeout(Duration::from_secs(2), &mut serve).await; },
         _ = updates.shutdown.notified() => {
             // Long-lived SSE/WS clients must not hold the web process open indefinitely.
@@ -545,6 +550,216 @@ async fn main() -> anyhow::Result<()> {
     // stdio. CLOEXEC closes auth locks and sockets even if Arc tasks still exist.
     updates.exec_pending()?;
     Ok(())
+}
+
+/// What a peer may hold open before it has authenticated. `axum::serve` has
+/// neither bound: any host that can reach the port could park idle or
+/// half-sent connections until this process runs out of file descriptors.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// For a complete request head, on a new connection and again between
+    /// keep-alive requests. Bodies, responses, event streams and upgraded
+    /// (WebSocket) connections are not timed: uploads and terminals stay open.
+    header_read: Duration,
+    /// Open sockets, including event streams and WebSockets.
+    connections: usize,
+    /// One address (an IPv6 /64) cannot take every slot. A trusted proxy
+    /// carries everyone's connections and is only bound by the total.
+    per_address: usize,
+}
+impl Limits {
+    fn local() -> Self {
+        // Every terminal stream also holds a Core socket, and stores, updates
+        // and attachments need files: leave half the descriptors for those.
+        let mut files = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let available = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) } == 0 {
+            usize::try_from(files.rlim_cur).unwrap_or(usize::MAX)
+        } else {
+            256
+        };
+        let connections = (available / 2).clamp(32, 512);
+        Self {
+            header_read: Duration::from_secs(15),
+            connections,
+            per_address: connections / 2,
+        }
+    }
+}
+
+/// The accepted socket owns its place under both caps for as long as it is
+/// open. A WebSocket outlives hyper's connection future (the upgrade hands the
+/// socket to the handler), so counting tasks instead would miss those.
+struct Counted {
+    stream: tokio::net::TcpStream,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _address: Option<AddressSlot>,
+}
+struct AddressSlot {
+    open: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    address: std::net::IpAddr,
+}
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap();
+        if let Some(count) = open.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.address);
+            }
+        }
+    }
+}
+impl tokio::io::AsyncRead for Counted {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+impl tokio::io::AsyncWrite for Counted {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+/// `axum::serve` with a header-read timeout and connection caps: HTTP/1.1 with
+/// upgrades, the peer address as `ConnectInfo`, and the same graceful stop.
+/// Returns once `stop` resolves and in-flight requests have finished; the
+/// caller bounds that wait, because event streams never finish on their own.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    limits: Limits,
+    trusted_proxies: Vec<std::net::IpAddr>,
+    stop: impl Future<Output = ()>,
+) {
+    use tower::ServiceExt;
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
+    let open = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let (closing, _) = tokio::sync::watch::channel(false);
+    let (alive, mut finished) = tokio::sync::mpsc::channel::<()>(1);
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        // Take the slot before accepting: at the cap, new clients wait in the
+        // kernel's backlog instead of costing a descriptor each.
+        let slot = tokio::select! {
+            _ = &mut stop => break,
+            slot = slots.clone().acquire_owned() => slot.expect("never closed"),
+        };
+        let (stream, peer) = tokio::select! {
+            _ = &mut stop => break,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    // The peer gave up, or descriptors ran out elsewhere in this
+                    // process: wait for some to close rather than spin.
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+            },
+        };
+        let canonical = peer.ip().to_canonical();
+        let address = if trusted_proxies
+            .iter()
+            .any(|p| p.to_canonical() == canonical)
+        {
+            None
+        } else {
+            let address = auth::address_bucket(canonical);
+            let mut counts = open.lock().unwrap();
+            let count = counts.entry(address).or_insert(0usize);
+            if *count >= limits.per_address {
+                // Closed unanswered; this address's other connections still work.
+                continue;
+            }
+            *count += 1;
+            Some(AddressSlot {
+                open: open.clone(),
+                address,
+            })
+        };
+        let io = hyper_util::rt::TokioIo::new(Counted {
+            stream,
+            _slot: slot,
+            _address: address,
+        });
+        let app = app.clone();
+        let mut closing = closing.subscribe();
+        let alive = alive.clone();
+        tokio::spawn(async move {
+            let _alive = alive;
+            let service = hyper::service::service_fn(
+                move |mut request: axum::http::Request<hyper::body::Incoming>| {
+                    // The socket peer; `Auth::client_addr` decides whether a
+                    // forwarding header may speak for it.
+                    request
+                        .extensions_mut()
+                        .insert(axum::extract::ConnectInfo(peer));
+                    app.clone().oneshot(request)
+                },
+            );
+            let mut connection = std::pin::pin!(
+                hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(limits.header_read)
+                    .serve_connection(io, service)
+                    .with_upgrades()
+            );
+            let stopping = async move {
+                let _ = closing.wait_for(|closing| *closing).await;
+            };
+            tokio::select! {
+                _ = connection.as_mut() => {}
+                _ = stopping => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
+    }
+    drop(listener);
+    closing.send_replace(true);
+    drop(alive);
+    // `None` once every connection task has dropped its sender.
+    finished.recv().await;
 }
 
 fn local_mode() -> Value {
@@ -585,8 +800,10 @@ async fn login(
     Json(body): Json<Login>,
 ) -> Result<Response, ApiError> {
     app.auth.same_origin(&headers, false)?;
-    let from = client.map(|c| c.0.0.ip());
-    match app.auth.login_from(from, &body.token) {
+    // Behind the documented HTTPS proxy every socket peer is the proxy; only an
+    // operator-named proxy may say who the client was.
+    let from = client.map(|c| app.auth.client_addr(c.0.0.ip(), &headers));
+    match app.auth.login_from(from, &headers, &body.token) {
         Ok(cookie) => Ok((
             [(header::SET_COOKIE, cookie)],
             Json(json!({"authenticated":true})),
@@ -846,11 +1063,307 @@ mod tests {
                 .unwrap()
                 .contains("HttpOnly")
         );
+        // Opening the private link again in a signed-in browser keeps its session.
+        let cookie = ok.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut again = request(&"a".repeat(64));
+        again
+            .headers_mut()
+            .insert("cookie", cookie.split(';').next().unwrap().parse().unwrap());
+        let again = server.clone().oneshot(again).await.unwrap();
+        assert_eq!(again.status(), 200);
+        assert_eq!(
+            again.headers()[header::SET_COOKIE].to_str().unwrap(),
+            cookie
+        );
         let bad = server.oneshot(request("incorrect")).await.unwrap();
         assert_eq!(bad.status(), 401);
         use http_body_util::BodyExt;
         let body = bad.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["message"], "Invalid access token");
+    }
+    #[tokio::test]
+    async fn login_throttle_follows_the_client_only_behind_a_trusted_proxy() {
+        let proxy: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let guesser: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let request = |forwarded: &str| {
+            Request::post("/api/login")
+                .header("content-type", "application/json")
+                .header("host", "localhost:8001")
+                .header("origin", "http://localhost:8001")
+                .header("x-forwarded-for", forwarded)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    proxy, 40000,
+                )))
+                .body(Body::from(json!({"token":"a".repeat(64)}).to_string()))
+                .unwrap()
+        };
+        let proxied = Arc::new(App {
+            updates: update::Updater::development(),
+            core: Core::new("/nonexistent".into()),
+            auth: Auth::new("a".repeat(64), None).trust_proxies(vec![proxy]),
+        });
+        // Thirty wrong tokens from one client behind the proxy.
+        for _ in 0..30 {
+            let _ = proxied
+                .auth
+                .login_from(Some(guesser), &HeaderMap::new(), "wrong");
+        }
+        let server = router(proxied);
+        let limited = server
+            .clone()
+            .oneshot(request("203.0.113.7"))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        // The left entry is the client's own claim; the proxy appended the right one.
+        let limited = server
+            .clone()
+            .oneshot(request("198.51.100.1, 203.0.113.7"))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        let other = server.oneshot(request("203.0.113.8")).await.unwrap();
+        assert_eq!(other.status(), 200);
+
+        // Not configured: the header is the sender's claim and changes nothing.
+        let direct = app();
+        for _ in 0..30 {
+            let _ = direct
+                .auth
+                .login_from(Some(proxy), &HeaderMap::new(), "wrong");
+        }
+        let spoofed = router(direct)
+            .oneshot(request("203.0.113.8"))
+            .await
+            .unwrap();
+        assert_eq!(spoofed.status(), 429);
+    }
+
+    mod serving {
+        use super::*;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+        };
+        const WAIT: Duration = Duration::from_secs(10);
+
+        fn test_router() -> Router {
+            Router::new()
+                .route("/", get(|| async { "ok" }))
+                .route(
+                    "/who",
+                    get(
+                        |client: axum::Extension<
+                            axum::extract::ConnectInfo<std::net::SocketAddr>,
+                        >| async move { client.0.0.ip().to_string() },
+                    ),
+                )
+                .route(
+                    "/size",
+                    post(|body: axum::body::Bytes| async move { body.len().to_string() }),
+                )
+                .route(
+                    "/stream",
+                    get(|| async {
+                        Sse::new(async_stream::stream! {
+                            for n in 0..8 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                yield Ok::<_, Infallible>(Event::default().data(n.to_string()));
+                            }
+                        })
+                    }),
+                )
+                .route(
+                    "/ws",
+                    get(|upgrade: axum::extract::ws::WebSocketUpgrade| async {
+                        upgrade.on_upgrade(|mut socket| async move {
+                            while let Some(Ok(message)) = socket.recv().await {
+                                if socket.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    }),
+                )
+        }
+        struct Server {
+            address: std::net::SocketAddr,
+            stop: tokio::sync::oneshot::Sender<()>,
+            done: tokio::task::JoinHandle<()>,
+        }
+        async fn start(limits: Limits, trusted: Vec<std::net::IpAddr>) -> Server {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let done = tokio::spawn(serve(listener, test_router(), limits, trusted, async {
+                let _ = stopped.await;
+            }));
+            Server {
+                address,
+                stop,
+                done,
+            }
+        }
+        fn limits(header_read: Duration, connections: usize, per_address: usize) -> Limits {
+            Limits {
+                header_read,
+                connections,
+                per_address,
+            }
+        }
+        /// Everything the server sends until it closes the connection.
+        async fn until_closed(stream: &mut TcpStream) -> String {
+            let mut reply = Vec::new();
+            tokio::time::timeout(WAIT, stream.read_to_end(&mut reply))
+                .await
+                .expect("server did not close the connection")
+                .ok();
+            String::from_utf8_lossy(&reply).into_owned()
+        }
+        async fn fetch(address: std::net::SocketAddr, path: &str) -> String {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            until_closed(&mut stream).await
+        }
+
+        #[tokio::test]
+        async fn idle_and_half_sent_requests_are_closed_but_streams_and_uploads_are_not() {
+            let server = start(limits(Duration::from_millis(300), 16, 16), vec![]).await;
+            let started = std::time::Instant::now();
+            // Says nothing at all.
+            let mut silent = TcpStream::connect(server.address).await.unwrap();
+            // Starts a request head and never finishes it.
+            let mut partial = TcpStream::connect(server.address).await.unwrap();
+            partial
+                .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nX-Slow: ")
+                .await
+                .unwrap();
+            // Finishes one request, then idles on the kept-alive connection.
+            let mut kept = TcpStream::connect(server.address).await.unwrap();
+            kept.write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(!until_closed(&mut silent).await.contains("200 OK"));
+            assert!(!until_closed(&mut partial).await.contains("200 OK"));
+            let reply = until_closed(&mut kept).await;
+            assert!(reply.starts_with("HTTP/1.1 200 OK") && reply.ends_with("ok"));
+            assert!(started.elapsed() >= Duration::from_millis(300));
+
+            // An event stream runs for four times the limit, uninterrupted.
+            let stream = fetch(server.address, "/stream").await;
+            assert!(
+                stream.contains("data: 0") && stream.contains("data: 7"),
+                "{stream}"
+            );
+            // So does an upload whose body trickles in after a prompt head.
+            let mut upload = TcpStream::connect(server.address).await.unwrap();
+            upload
+                .write_all(
+                    b"POST /size HTTP/1.1\r\nHost: test\r\nContent-Length: 8\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                upload.write_all(b"x").await.unwrap();
+            }
+            let reply = until_closed(&mut upload).await;
+            assert!(
+                reply.starts_with("HTTP/1.1 200 OK") && reply.ends_with('8'),
+                "{reply}"
+            );
+            // And a WebSocket that stays quiet for longer than the limit.
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+            let (mut socket, _) =
+                tokio_tungstenite::connect_async(format!("ws://{}/ws", server.address))
+                    .await
+                    .unwrap();
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            socket.send(Message::text("still here")).await.unwrap();
+            let echoed = tokio::time::timeout(WAIT, socket.next()).await.unwrap();
+            assert_eq!(echoed.unwrap().unwrap(), Message::text("still here"));
+            // The handler sees the socket peer.
+            assert!(fetch(server.address, "/who").await.ends_with("127.0.0.1"));
+            drop(socket);
+            server.stop.send(()).unwrap();
+            tokio::time::timeout(WAIT, server.done)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn one_address_cannot_take_every_connection_and_sockets_count_until_closed() {
+            // A long header limit: connections below are refused by the cap alone.
+            let server = start(limits(Duration::from_secs(60), 8, 2), vec![]).await;
+            let (socket, _) =
+                tokio_tungstenite::connect_async(format!("ws://{}/ws", server.address))
+                    .await
+                    .unwrap();
+            let idle = TcpStream::connect(server.address).await.unwrap();
+            // Wait until both are counted: accepting is asynchronous.
+            let mut refused = String::from("200 OK");
+            for _ in 0..100 {
+                refused = fetch(server.address, "/").await;
+                if !refused.contains("200 OK") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(refused, "", "a third connection must be closed unanswered");
+            // The upgraded WebSocket still holds its place; closing it frees one.
+            drop(socket);
+            let mut served = String::new();
+            for _ in 0..100 {
+                served = fetch(server.address, "/").await;
+                if served.contains("200 OK") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(served.contains("200 OK"), "{served}");
+            drop(idle);
+
+            // A trusted proxy carries every client and is bound by the total only.
+            let proxied = start(
+                limits(Duration::from_secs(60), 8, 1),
+                vec!["127.0.0.1".parse().unwrap()],
+            )
+            .await;
+            let _held = [
+                TcpStream::connect(proxied.address).await.unwrap(),
+                TcpStream::connect(proxied.address).await.unwrap(),
+            ];
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(fetch(proxied.address, "/").await.contains("200 OK"));
+        }
+
+        #[tokio::test]
+        async fn at_the_total_cap_new_clients_wait_instead_of_costing_descriptors() {
+            let server = start(limits(Duration::from_secs(60), 2, 8), vec![]).await;
+            let first = TcpStream::connect(server.address).await.unwrap();
+            let _second = TcpStream::connect(server.address).await.unwrap();
+            let waiting = tokio::spawn(fetch(server.address, "/"));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!waiting.is_finished());
+            drop(first);
+            let reply = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+            assert!(reply.contains("200 OK"), "{reply}");
+            let local = Limits::local();
+            assert!((32..=512).contains(&local.connections));
+            assert!(local.per_address < local.connections && local.per_address >= 16);
+            assert!(local.header_read >= Duration::from_secs(5));
+        }
     }
 }

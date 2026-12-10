@@ -27,6 +27,13 @@ import httpx
 from websockets.asyncio.client import connect
 
 
+def session_cookie(client):
+    """The server names its session cookie after its port."""
+    values = [value for name, value in client.cookies.items() if name.startswith("herdr_session_")]
+    assert len(values) == 1, "expected exactly one port-scoped session cookie"
+    return values[0]
+
+
 async def main(binary: Path, keep: bool, hold: bool):
     root = Path(tempfile.mkdtemp(prefix="herdr-web-smoke-"))
     os.chmod(root, 0o700)
@@ -126,10 +133,10 @@ async def main(binary: Path, keep: bool, hold: bool):
             assert "HttpOnly" in response.headers["set-cookie"] and "SameSite=Strict" in response.headers["set-cookie"]
             client.headers["Origin"] = origin
             assert (await client.get("/api/session")).status_code == 200
-            session_before_restart = client.cookies.get("herdr_session")
+            session_before_restart = session_cookie(client)
             await restart_server()
             assert (await client.get("/api/session")).status_code == 200, "browser session must survive server restart"
-            assert client.cookies.get("herdr_session") == session_before_restart
+            assert session_cookie(client) == session_before_restart
             assert (await client.post("/api/logout", headers={"Origin": "http://evil.example"})).status_code == 403
             print("PASS browser session survives real web-server restart; Origin protections unchanged")
             update = await client.get("/api/updates")
@@ -272,6 +279,12 @@ async def main(binary: Path, keep: bool, hold: bool):
                 assert path.is_relative_to(root / ("b" if item["on"] else "a")), "upload went to the wrong machine"
                 assert path.suffix == ".png" and path.read_bytes() == image
                 assert result["terminal"] == item["terminal"] and result["bytes"] == len(image)
+                # Any other file is staged under a safe form of the name it is given.
+                named = await client.post("/api/attachments", params={"terminal": item["terminal"], "name": "../Design notes.md"}, content=b"# notes\n", headers=upload_headers)
+                assert named.status_code == 200, named.text
+                path = Path(named.json()["path"])
+                assert path.is_relative_to(root / ("b" if item["on"] else "a")), "upload went to the wrong machine"
+                assert path.name == "Design_notes.md" and path.read_bytes() == b"# notes\n"
             assert (await client.post("/api/attachments", params={"terminal": local["terminal"]}, content=image, headers=upload_headers | {"Origin": "http://evil.example"})).status_code == 403
             async with httpx.AsyncClient(base_url=origin) as anonymous:
                 assert (await anonymous.post("/api/attachments", params={"terminal": local["terminal"]}, content=image, headers=upload_headers | {"Origin": origin})).status_code == 401
@@ -299,7 +312,7 @@ async def main(binary: Path, keep: bool, hold: bool):
             uploaded = await client.post("/api/attachments", params={"terminal": local["terminal"]}, content=large, headers=upload_headers)
             assert uploaded.status_code == 200, uploaded.text
             assert Path(uploaded.json()["path"]).read_bytes() == large
-            print("PASS bounded native image upload, exact local/federated destination, auth/Origin and format/size rejection")
+            print("PASS bounded native image and file upload, exact local/federated destination, auth/Origin and format/size rejection")
             cookies = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
             wsbase = origin.replace("http://", "ws://") + "/api/terminal"
 
@@ -395,7 +408,7 @@ async def main(binary: Path, keep: bool, hold: bool):
                         old_token = token
                         rotated = await client.post("/api/access/rotate", json={})
                         assert rotated.status_code == 200 and rotated.json() == {"rotated": True}
-                        assert client.cookies.get("herdr_session") == session_before_restart
+                        assert session_cookie(client) == session_before_restart
                         assert (await other.get("/api/state")).status_code == 401
                         assert (await other.get("/api/state", headers={"Cookie": "", "Authorization": "Bearer " + old_token})).status_code == 401
                         assert (await other.post("/api/access/rotate", json={})).status_code == 401

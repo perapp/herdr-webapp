@@ -62,7 +62,8 @@ fn local_id(s: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
     })
 }
-fn address(s: &str) -> bool {
+/// `t<id>` or `<machine>/t<id>`: an address, never a label or a name.
+pub(crate) fn address(s: &str) -> bool {
     if let Some((machine, id)) = s.split_once('/') {
         !machine.is_empty()
             && machine.len() <= 128

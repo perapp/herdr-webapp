@@ -271,18 +271,39 @@ fn journal_path(store: &Path) -> PathBuf {
     path.into()
 }
 
-fn read_token(path: &Path) -> anyhow::Result<String> {
+/// The only reader of the token file, at startup and again under the store
+/// lock. Exactly 0600, not merely "no group/other access": rotation replaces
+/// this file, and a store that only fails then fails closed for every signed-in
+/// browser. A read-only (0400) or hard-linked token is therefore refused here,
+/// before anyone is served, with a message that names the file to fix.
+/// Never attach the contents: errors name the path and nothing else.
+pub fn read_token_file(path: &Path) -> anyhow::Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open token file {} (symlinks are refused)", path.display()))?;
+    if validate_private_file(&file).is_err() {
+        bail!(
+            "token file must be a regular, user-owned file with mode 0600 and no other hard links \
+             (try `chmod 600`): {}",
+            path.display()
+        );
+    }
     let mut bytes = Vec::new();
-    private_file(path)?.take(4097).read_to_end(&mut bytes)?;
-    let token = std::str::from_utf8(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid private token"))?
-        .trim();
+    file.take(4097)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read token file {}", path.display()))?;
+    let token = std::str::from_utf8(&bytes).map(str::trim).unwrap_or("");
     if !(32..=4096).contains(&token.len())
         || !token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        bail!("invalid private token");
+        bail!(
+            "token file must contain 32–4096 URL-safe characters: {}",
+            path.display()
+        );
     }
     Ok(token.to_owned())
 }
@@ -378,6 +399,11 @@ pub struct Auth {
     /// Failed sign-ins in the last minute, keyed by client address bucket.
     attempts: Mutex<Vec<(Option<std::net::IpAddr>, Instant)>>,
     pub origin: Option<String>,
+    /// Cookies are scoped to a host, not a port: the name carries the port so
+    /// two servers on one host do not overwrite each other's session.
+    cookie_name: String,
+    /// Reverse proxies whose `X-Forwarded-For` names the real client.
+    trusted_proxies: Vec<std::net::IpAddr>,
 }
 
 #[derive(Debug)]
@@ -397,14 +423,32 @@ pub fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
 fn equal(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
-fn cookie(headers: &HeaderMap) -> Option<String> {
+/// `herdr_session_<port>`, where the port is the one the browser uses: that of
+/// the public origin behind a proxy, otherwise the listening port. The earlier
+/// unscoped `herdr_session` is deliberately not accepted: whichever server
+/// wrote it last owned it, and a private link signs a browser in again.
+fn cookie_name(origin: Option<&str>, port: u16) -> String {
+    let port = origin
+        .and_then(|origin| origin.parse::<axum::http::Uri>().ok())
+        .and_then(|uri| {
+            uri.port_u16().or(match uri.scheme_str() {
+                Some("https") => Some(443),
+                Some("http") => Some(80),
+                _ => None,
+            })
+        })
+        .unwrap_or(port);
+    format!("herdr_session_{port}")
+}
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    // Browsers may split Cookie across header lines (HTTP/2 always may).
     headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
         .filter_map(|s| s.trim().split_once('='))
-        .find(|(k, _)| *k == "herdr_session")
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
 }
 impl Auth {
@@ -421,8 +465,21 @@ impl Auth {
             authorization_gate: tokio::sync::RwLock::new(()),
             _store_lock: None,
             attempts: Mutex::new(Vec::new()),
+            // No listener: an in-process adapter is reached with its bearer token.
+            cookie_name: cookie_name(origin.as_deref(), 0),
+            trusted_proxies: Vec::new(),
             origin,
         }
+    }
+    /// Explicit operator opt-in (`--trusted-proxy`); never inferred from headers.
+    pub fn trust_proxies(mut self, proxies: Vec<std::net::IpAddr>) -> Self {
+        self.trusted_proxies = proxies;
+        self
+    }
+    /// The address to hold responsible for a request: the socket peer, or the
+    /// client a trusted proxy reports.
+    pub fn client_addr(&self, peer: std::net::IpAddr, headers: &HeaderMap) -> std::net::IpAddr {
+        crate::forwarded::client_addr(peer, headers, &self.trusted_proxies)
     }
     #[cfg(test)]
     pub fn persistent(
@@ -430,7 +487,7 @@ impl Auth {
         origin: Option<String>,
         path: PathBuf,
     ) -> anyhow::Result<Self> {
-        Self::open(token, origin, path, None)
+        Self::open(token, origin, path, None, 0)
     }
 
     /// Production LAN constructor: rotation updates this exact startup token file.
@@ -441,8 +498,9 @@ impl Auth {
         origin: Option<String>,
         path: PathBuf,
         token_path: PathBuf,
+        port: u16,
     ) -> anyhow::Result<Self> {
-        Self::open(token, origin, path, Some(token_path))
+        Self::open(token, origin, path, Some(token_path), port)
     }
 
     fn open(
@@ -450,6 +508,7 @@ impl Auth {
         origin: Option<String>,
         path: PathBuf,
         token_path: Option<PathBuf>,
+        port: u16,
     ) -> anyhow::Result<Self> {
         let store_lock = lock_store(&path).context("lock private session store")?;
         if let Some(token_path) = &token_path {
@@ -458,7 +517,7 @@ impl Auth {
             } else {
                 // Re-read under the lock: the caller may have read before another
                 // server finished rotating and released its lock.
-                token = read_token(token_path)?;
+                token = read_token_file(token_path)?;
             }
         }
         let current = now().context("read session clock")?;
@@ -509,6 +568,8 @@ impl Auth {
             Err(_) => bail!("cannot open private session store"),
         }
         let auth = Self {
+            cookie_name: cookie_name(origin.as_deref(), port),
+            trusted_proxies: Vec::new(),
             origin,
             store: Some(path),
             token_path,
@@ -580,7 +641,7 @@ impl Auth {
         self.changed(state);
     }
 
-    fn authorized_locked(state: &Sessions, headers: &HeaderMap) -> bool {
+    fn authorized_locked(&self, state: &Sessions, headers: &HeaderMap) -> bool {
         if state.failed {
             return false;
         }
@@ -591,14 +652,14 @@ impl Auth {
         {
             return equal(&state.token, v);
         }
-        Self::cookie_owner_locked(state, headers).is_some()
+        self.cookie_owner_locked(state, headers).is_some()
     }
 
-    fn cookie_owner_locked(state: &Sessions, headers: &HeaderMap) -> Option<String> {
+    fn cookie_owner_locked(&self, state: &Sessions, headers: &HeaderMap) -> Option<String> {
         if state.failed {
             return None;
         }
-        let id = hash(&cookie(headers)?);
+        let id = hash(&cookie(headers, &self.cookie_name)?);
         state.entries.get(&id).and_then(|created| {
             now()
                 .ok()
@@ -611,7 +672,7 @@ impl Auth {
     /// Notifications must use this instead of a raw session cookie or access token.
     #[cfg(test)]
     pub fn cookie_owner(&self, headers: &HeaderMap) -> Option<String> {
-        Self::cookie_owner_locked(&self.sessions.lock().unwrap(), headers)
+        self.cookie_owner_locked(&self.sessions.lock().unwrap(), headers)
     }
 
     /// Acquire before authenticating a notification mutation; retain through
@@ -636,12 +697,12 @@ impl Auth {
     pub fn notification_owner(&self, headers: &HeaderMap) -> Result<String, ApiError> {
         let state = self.sessions.lock().unwrap();
         let denied = || error(StatusCode::UNAUTHORIZED, "Authentication required");
-        if !Self::authorized_locked(&state, headers) {
+        if !self.authorized_locked(&state, headers) {
             return Err(denied());
         }
         // An authenticated browser carrying both valid credentials remains
         // its cookie owner, matching the identity retained by rotation.
-        if let Some(owner) = Self::cookie_owner_locked(&state, headers) {
+        if let Some(owner) = self.cookie_owner_locked(&state, headers) {
             return Ok(owner);
         }
         if let Some(token) = headers
@@ -675,7 +736,7 @@ impl Auth {
 
     pub fn authorized(&self, headers: &HeaderMap) -> bool {
         let mut state = self.sessions.lock().unwrap();
-        let authorized = Self::authorized_locked(&state, headers);
+        let authorized = self.authorized_locked(&state, headers);
         if authorized && !state.authenticated {
             state.authenticated = true;
             self.changed(&mut state);
@@ -717,14 +778,20 @@ impl Auth {
     }
     #[cfg(test)]
     pub fn login(&self, token: &str) -> Result<String, ApiError> {
-        self.login_from(None, token)
+        self.login_from(None, &HeaderMap::new(), token)
     }
     /// Only failed attempts count, per client address, so one LAN client
     /// guessing tokens cannot lock out everyone else. The global ceiling bounds
-    /// memory and total guesses when many addresses take part.
+    /// memory and total guesses when many addresses take part. A limited
+    /// address is refused even with the right token or a valid cookie: an
+    /// exemption would tell a guesser which token was right.
+    ///
+    /// `headers` are the request's: a browser that is already signed in keeps
+    /// its session instead of collecting a new permanent one per link opened.
     pub fn login_from(
         &self,
         from: Option<std::net::IpAddr>,
+        headers: &HeaderMap,
         token: &str,
     ) -> Result<String, ApiError> {
         let from = from.map(address_bucket);
@@ -748,15 +815,33 @@ impl Auth {
             attempts.push((from, Instant::now()));
             return Err(error(StatusCode::UNAUTHORIZED, "Invalid access token"));
         }
+        // The token was checked first: a cookie alone never passes this point,
+        // and a cookie revoked by logout or rotation falls through to a new one.
+        if self.cookie_owner_locked(&sessions, headers).is_some()
+            && let Some(presented) = cookie(headers, &self.cookie_name)
+        {
+            if !sessions.authenticated {
+                sessions.authenticated = true;
+                self.changed(&mut sessions);
+            }
+            return Ok(self.cookie(&presented, false));
+        }
         let session = random_secret();
         let current = now().map_err(|_| Self::storage_error())?;
         let mut next = sessions.entries.clone();
         next.retain(|_, created| valid_time(*created, current));
-        if next.len() >= MAX_SESSIONS {
-            return Err(error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many active sessions",
-            ));
+        // Sessions never expire, so a full store would otherwise refuse the
+        // token's holder forever. Retire the oldest instead; that browser signs
+        // in again with its link, and the revision change below ends its streams.
+        while next.len() >= MAX_SESSIONS {
+            let Some(oldest) = next
+                .iter()
+                .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            next.remove(&oldest);
         }
         next.insert(hash(&session), current);
         let previous = std::mem::replace(&mut sessions.entries, next);
@@ -775,7 +860,7 @@ impl Auth {
             return Err(Self::storage_error());
         }
         let mut next = sessions.entries.clone();
-        if let Some(c) = cookie(headers) {
+        if let Some(c) = cookie(headers, &self.cookie_name) {
             next.remove(&hash(&c));
         }
         sessions.entries = next;
@@ -794,13 +879,13 @@ impl Auth {
         // Deliberately do not use the bearer-only missing-Origin exception.
         self.same_origin(headers, true)?;
         let mut state = self.sessions.lock().unwrap();
-        let owner = Self::cookie_owner_locked(&state, headers).ok_or_else(|| {
+        let owner = self.cookie_owner_locked(&state, headers).ok_or_else(|| {
             error(
                 StatusCode::UNAUTHORIZED,
                 "A signed-in browser session is required",
             )
         })?;
-        if !Self::authorized_locked(&state, headers) {
+        if !self.authorized_locked(&state, headers) {
             return Err(error(StatusCode::UNAUTHORIZED, "Authentication required"));
         }
         let token = random_secret();
@@ -839,17 +924,18 @@ impl Auth {
     /// A bearer-only request never receives a browser session cookie.
     pub fn renew_cookie(&self, headers: &HeaderMap) -> Option<String> {
         let state = self.sessions.lock().unwrap();
-        if !Self::authorized_locked(&state, headers)
-            || Self::cookie_owner_locked(&state, headers).is_none()
+        if !self.authorized_locked(&state, headers)
+            || self.cookie_owner_locked(&state, headers).is_none()
         {
             return None;
         }
-        Some(self.cookie(&cookie(headers)?, false))
+        Some(self.cookie(&cookie(headers, &self.cookie_name)?, false))
     }
 
     fn cookie(&self, value: &str, expired: bool) -> String {
         format!(
-            "herdr_session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
+            "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
+            self.cookie_name,
             if expired { 0 } else { COOKIE_MAX_AGE },
             if self
                 .origin
@@ -868,7 +954,7 @@ const MAX_FAILED_LOGINS_PER_ADDRESS: usize = 30;
 const MAX_FAILED_LOGINS: usize = 600;
 
 /// One IPv6 host normally controls a whole /64, so count that as one client.
-fn address_bucket(address: std::net::IpAddr) -> std::net::IpAddr {
+pub(crate) fn address_bucket(address: std::net::IpAddr) -> std::net::IpAddr {
     match address.to_canonical() {
         std::net::IpAddr::V6(v6) => {
             let mut s = v6.segments();
@@ -910,6 +996,11 @@ pub async fn security_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// In-memory and test stores have no listener; their cookie carries port 0.
+    const NAME: &str = "herdr_session_0";
+    fn cookie(headers: &HeaderMap) -> Option<String> {
+        super::cookie(headers, NAME)
+    }
     #[test]
     fn failed_logins_are_limited_per_address_and_never_block_others() {
         let auth = Auth::new("secret".into(), None);
@@ -917,19 +1008,23 @@ mod tests {
         let quiet = Some("192.168.1.51".parse().unwrap());
         for _ in 0..MAX_FAILED_LOGINS_PER_ADDRESS {
             assert_eq!(
-                auth.login_from(noisy, "wrong").unwrap_err().0,
+                auth.login_from(noisy, &HeaderMap::new(), "wrong")
+                    .unwrap_err()
+                    .0,
                 StatusCode::UNAUTHORIZED
             );
         }
         // Even the right token is refused from the limited address.
         assert_eq!(
-            auth.login_from(noisy, "secret").unwrap_err().0,
+            auth.login_from(noisy, &HeaderMap::new(), "secret")
+                .unwrap_err()
+                .0,
             StatusCode::TOO_MANY_REQUESTS
         );
-        auth.login_from(quiet, "secret").unwrap();
+        auth.login_from(quiet, &HeaderMap::new(), "secret").unwrap();
         // Successful sign-ins never count against an address.
         for _ in 0..3 {
-            auth.login_from(quiet, "secret").unwrap();
+            auth.login_from(quiet, &HeaderMap::new(), "secret").unwrap();
         }
         assert_eq!(
             auth.attempts.lock().unwrap().len(),
@@ -1107,10 +1202,11 @@ mod tests {
             atomic_private_write(&token_path, b"0123456789abcdef0123456789abcdef").unwrap();
         }
         Auth::persistent_with_token_path(
-            read_token(&token_path).unwrap(),
+            read_token_file(&token_path).unwrap(),
             None,
             dir.join("sessions"),
             token_path,
+            0,
         )
         .unwrap()
     }
@@ -1141,7 +1237,7 @@ mod tests {
         assert!(auth.login(&old).is_err());
         let new = auth.current_token_snapshot().unwrap().token;
         assert_ne!(old, new);
-        assert_eq!(read_token(&dir.path().join("token")).unwrap(), new);
+        assert_eq!(read_token_file(&dir.path().join("token")).unwrap(), new);
         assert!(
             !std::fs::read_to_string(dir.path().join("sessions"))
                 .unwrap()
@@ -1181,7 +1277,7 @@ mod tests {
         assert_eq!(after.version, 1);
         assert_eq!(
             after.token_hash,
-            hash(&read_token(&dir.path().join("token")).unwrap())
+            hash(&read_token_file(&dir.path().join("token")).unwrap())
         );
         assert_ne!(after.token_hash, before.token_hash);
         assert_eq!(after.sessions.len(), 1);
@@ -1214,8 +1310,8 @@ mod tests {
         let auth = persistent(&path, "secret").unwrap();
         assert!(auth.authorized(&keeper));
         assert!(!auth.authorized(&removed));
-        assert!(!auth.authorized(&headers_for("herdr_session=expired")));
-        assert!(auth.authorized(&headers_for("herdr_session=fresh")));
+        assert!(!auth.authorized(&headers_for("herdr_session_0=expired")));
+        assert!(auth.authorized(&headers_for("herdr_session_0=fresh")));
         drop(auth);
         data.sessions
             .insert(keeper_id, now().unwrap() - LEGACY_SESSION_LIFETIME * 2);
@@ -1412,13 +1508,14 @@ mod tests {
                     None,
                     store.clone(),
                     dir.path().join("token"),
+                    0,
                 )
                 .unwrap();
                 assert!(auth.authorized(&current));
                 assert!(!auth.authorized(&other));
                 assert!(auth.login(&old).is_err());
                 assert_eq!(auth.current_token_snapshot().unwrap().token, token);
-                assert_eq!(read_token(&dir.path().join("token")).unwrap(), token);
+                assert_eq!(read_token_file(&dir.path().join("token")).unwrap(), token);
                 assert!(!journal_path(&store).exists());
                 drop(auth);
                 assert!(rotating_auth(dir.path()).authorized(&current));
@@ -1499,6 +1596,220 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(auth.logout(&headers).is_err());
         assert!(!auth.authorized(&headers));
+    }
+
+    #[test]
+    fn a_signed_in_browser_reuses_its_session_and_a_full_store_evicts_the_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions");
+        let auth = persistent(&path, "secret").unwrap();
+        let first = auth.login("secret").unwrap();
+        let headers = headers_for(&first);
+        let changes = auth.subscribe();
+        // Opening the private link again, with a valid cookie: same identity.
+        for _ in 0..3 {
+            let again = auth.login_from(None, &headers, "secret").unwrap();
+            assert_eq!(again, first);
+        }
+        assert_eq!(auth.sessions.lock().unwrap().entries.len(), 1);
+        assert!(!changes.has_changed().unwrap());
+        // The cookie never stands in for the token, and failures still count.
+        assert_eq!(
+            auth.login_from(None, &headers, "wrong").unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(auth.attempts.lock().unwrap().len(), 1);
+        // An unknown or revoked cookie gets a new session, not the old value.
+        let stranger = headers_for("herdr_session_0=invented");
+        let minted = auth.login_from(None, &stranger, "secret").unwrap();
+        assert!(!minted.contains("invented"));
+        assert!(!auth.authorized(&stranger));
+        auth.logout(&headers).unwrap();
+        let after = auth.login_from(None, &headers, "secret").unwrap();
+        assert_ne!(after, first);
+        assert!(!auth.authorized(&headers));
+        drop(auth);
+
+        // A full store retires its oldest session instead of refusing sign-in.
+        let auth = Auth::new("secret".into(), None);
+        let current = now().unwrap();
+        {
+            let mut state = auth.sessions.lock().unwrap();
+            for n in 0..MAX_SESSIONS as u64 {
+                state
+                    .entries
+                    .insert(hash(&format!("s{n}")), current - 1 - n);
+            }
+        }
+        let oldest = headers_for(&format!("{NAME}=s{}", MAX_SESSIONS - 1));
+        let newest = headers_for(&format!("{NAME}=s0"));
+        assert!(auth.authorized(&oldest) && auth.authorized(&newest));
+        let mut changes = auth.subscribe();
+        changes.borrow_and_update();
+        let added = headers_for(&auth.login("secret").unwrap());
+        // Streams of the retired session recheck and end.
+        assert!(changes.has_changed().unwrap());
+        assert!(!auth.authorized(&oldest));
+        assert!(auth.authorized(&newest) && auth.authorized(&added));
+        assert_eq!(auth.sessions.lock().unwrap().entries.len(), MAX_SESSIONS);
+        // Reuse needs no room: a full store never costs a signed-in browser.
+        auth.login_from(None, &added, "secret").unwrap();
+        assert!(auth.authorized(&newest));
+        // A limited address is refused even with a valid cookie and token.
+        let noisy = Some("192.168.1.50".parse().unwrap());
+        for _ in 0..MAX_FAILED_LOGINS_PER_ADDRESS {
+            assert!(auth.login_from(noisy, &added, "wrong").is_err());
+        }
+        assert_eq!(
+            auth.login_from(noisy, &added, "secret").unwrap_err().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[test]
+    fn reuse_fails_closed_and_follows_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = rotating_auth(dir.path());
+        let old = auth.current_token_snapshot().unwrap().token;
+        let keeper = origin_headers(&auth.login(&old).unwrap());
+        let other = origin_headers(&auth.login(&old).unwrap());
+        auth.rotate(&keeper).unwrap();
+        let new = auth.current_token_snapshot().unwrap().token;
+        // Neither the old token nor a revoked cookie is revived by the other.
+        assert!(auth.login_from(None, &keeper, &old).is_err());
+        let minted = auth.login_from(None, &other, &new).unwrap();
+        assert!(!auth.authorized(&other));
+        assert_ne!(cookie(&headers_for(&minted)), cookie(&other));
+        let kept = auth.login_from(None, &keeper, &new).unwrap();
+        assert_eq!(cookie(&headers_for(&kept)), cookie(&keeper));
+        // Broken storage: no reuse, no session, for anyone.
+        auth.fail_closed(&mut auth.sessions.lock().unwrap());
+        assert_eq!(
+            auth.login_from(None, &keeper, &new).unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn the_cookie_is_named_after_the_port_the_browser_uses() {
+        assert_eq!(cookie_name(None, 8001), "herdr_session_8001");
+        assert_eq!(
+            cookie_name(Some("http://box:9000"), 8001),
+            "herdr_session_9000"
+        );
+        assert_eq!(
+            cookie_name(Some("https://herdr.example"), 8001),
+            "herdr_session_443"
+        );
+        assert_eq!(
+            cookie_name(Some("http://herdr.example"), 8001),
+            "herdr_session_80"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        let open = |dir: &Path, port| {
+            Auth::open("secret".into(), None, dir.join("sessions"), None, port).unwrap()
+        };
+        let (a, b) = (open(&one, 8001), open(&two, 8002));
+        let (cookie_a, cookie_b) = (a.login("secret").unwrap(), b.login("secret").unwrap());
+        assert!(cookie_a.starts_with("herdr_session_8001="));
+        assert!(cookie_b.starts_with("herdr_session_8002="));
+        // One browser, one host: both cookies are sent to both servers.
+        let mut both = HeaderMap::new();
+        let pair = |c: &str| c.split(';').next().unwrap().to_owned();
+        both.insert(
+            "cookie",
+            format!("{}; {}", pair(&cookie_a), pair(&cookie_b))
+                .parse()
+                .unwrap(),
+        );
+        assert!(a.authorized(&both) && b.authorized(&both));
+        // Signing in, renewing and signing out all use this server's name.
+        assert_eq!(a.login_from(None, &both, "secret").unwrap(), cookie_a);
+        assert!(
+            a.renew_cookie(&both)
+                .unwrap()
+                .starts_with("herdr_session_8001=")
+        );
+        assert!(b.logout(&both).unwrap().starts_with("herdr_session_8002=;"));
+        assert!(a.authorized(&both) && !b.authorized(&both));
+        // The earlier unscoped name is not a credential, whatever it holds.
+        let value = pair(&cookie_a).split_once('=').unwrap().1.to_owned();
+        assert!(!a.authorized(&headers_for(&format!("herdr_session={value}"))));
+        assert!(!a.authorized(&headers_for(&format!("herdr_session_8002={value}"))));
+    }
+
+    #[test]
+    fn token_file_must_be_exactly_private_and_errors_name_only_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let secret = "0123456789abcdef0123456789abcdef";
+        atomic_private_write(&path, secret.as_bytes()).unwrap();
+        assert_eq!(read_token_file(&path).unwrap(), secret);
+        let refused = |path: &Path| {
+            let message = format!("{:#}", read_token_file(path).err().unwrap());
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert!(message.contains("token file") && !message.contains("session store"));
+            assert!(!message.contains(secret));
+            message
+        };
+        // Read-only would start, then break every session at the first rotation.
+        for mode in [0o400, 0o640, 0o604, 0o644, 0o700] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(refused(&path).contains("0600"), "{mode:o}");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("hard-link");
+        std::fs::hard_link(&path, &link).unwrap();
+        refused(&path);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        refused(&link);
+        refused(&dir.path().join("missing"));
+        std::fs::write(&path, "short").unwrap();
+        assert!(refused(&path).contains("URL-safe"));
+        std::fs::write(&path, b"\xff\xfe").unwrap();
+        refused(&path);
+        // The server refuses to start rather than fail at rotation.
+        atomic_private_write(&path, secret.as_bytes()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let error = Auth::persistent_with_token_path(
+            secret.into(),
+            None,
+            dir.path().join("sessions"),
+            path.clone(),
+            8001,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn only_a_trusted_proxy_names_the_client() {
+        let proxy: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let direct = Auth::new("secret".into(), None);
+        assert_eq!(direct.client_addr(proxy, &headers), proxy);
+        let proxied = Auth::new("secret".into(), None).trust_proxies(vec![proxy]);
+        let client: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(proxied.client_addr(proxy, &headers), client);
+        // One guesser behind the proxy is limited; the proxy's other clients are not.
+        for _ in 0..MAX_FAILED_LOGINS_PER_ADDRESS {
+            let from = Some(proxied.client_addr(proxy, &headers));
+            assert!(proxied.login_from(from, &headers, "wrong").is_err());
+        }
+        let from = Some(proxied.client_addr(proxy, &headers));
+        assert_eq!(
+            proxied.login_from(from, &headers, "secret").unwrap_err().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        headers.insert("x-forwarded-for", "203.0.113.8".parse().unwrap());
+        let from = Some(proxied.client_addr(proxy, &headers));
+        proxied.login_from(from, &headers, "secret").unwrap();
     }
 
     #[test]

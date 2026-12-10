@@ -435,6 +435,12 @@ impl PeerService {
                 metadata.content_type == "application/octet-stream",
                 "unsupported upload type"
             );
+            ensure!(
+                metadata.name.as_ref().is_none_or(|n| !n.is_empty()
+                    && n.len() <= 255
+                    && !n.chars().any(char::is_control)),
+                "invalid file name"
+            );
             let mut body = Vec::with_capacity(metadata.size);
             while body.len() < metadata.size {
                 let Some(PeerMessage::Binary(chunk)) = incoming.recv().await else {
@@ -448,16 +454,19 @@ impl PeerService {
                 );
                 body.extend(chunk);
             }
-            // Percent-encode every byte, so a terminal address cannot introduce query fields.
-            let terminal: String = metadata
-                .terminal
-                .bytes()
-                .map(|b| format!("%{b:02X}"))
-                .collect();
+            // Percent-encode every byte, so neither value can introduce query fields.
+            let encode =
+                |value: &str| -> String { value.bytes().map(|b| format!("%{b:02X}")).collect() };
+            let terminal = encode(&metadata.terminal);
+            let name = metadata
+                .name
+                .as_deref()
+                .map(|name| format!("&name={}", encode(name)))
+                .unwrap_or_default();
             let response = self
                 .dispatch(
                     "POST",
-                    &format!("/api/attachments?terminal={terminal}"),
+                    &format!("/api/attachments?terminal={terminal}{name}"),
                     body,
                     Some("application/octet-stream"),
                 )
@@ -512,6 +521,10 @@ struct Upload {
     size: usize,
     #[serde(rename = "contentType")]
     content_type: String,
+    /// The file's own name; absent for an image (see `attachments`). Browsers
+    /// omit it for images, which an older connector therefore still accepts.
+    #[serde(default)]
+    name: Option<String>,
 }
 fn valid_id(id: &Value) -> bool {
     id.as_str()

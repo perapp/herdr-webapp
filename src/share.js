@@ -21,8 +21,11 @@
   const toEnd = () => { text.scrollTop = text.scrollHeight; };
   describe(); toEnd();
   if (data.live !== '1') return;
-  let timer, delay = 2000, busy = false;
-  const plan = () => { clearTimeout(timer); if (!data.gone && !document.hidden) timer = setTimeout(poll, delay); };
+  // An ended pane rarely comes back (only if its computer's Core was away):
+  // ask far less often, so an open page does not keep that computer busy.
+  const LIVE = 2000, ENDED = 30000;
+  let timer, delay = LIVE, busy = false;
+  const plan = () => { clearTimeout(timer); if (!data.gone && !document.hidden) timer = setTimeout(poll, data.ended === '1' ? Math.max(delay, ENDED) : delay); };
   async function poll() {
     if (busy) return;
     busy = true;
@@ -32,7 +35,7 @@
       else if (!response.ok) throw new Error('unavailable');
       else {
         const page = await response.json();
-        delete data.stale; delay = 2000;
+        delete data.stale; delay = LIVE;
         if (!page.unchanged && typeof page.text === 'string') {
           const follow = atEnd();
           text.textContent = page.text;

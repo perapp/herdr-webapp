@@ -67,10 +67,48 @@ struct CoreCandidate {
     bin: Option<PathBuf>,
     core_identity: Value,
 }
+/// hc downloads a release and restarts Core; far longer than this is a hang.
+const HC_UPDATE_LIMIT: Duration = Duration::from_secs(600);
+/// How long an updated Core may take to be seen again on the candidate version.
+const RECONNECT_LIMIT: Duration = Duration::from_secs(120);
 struct Inner {
     core: Component,
     candidate: Option<CoreCandidate>,
     busy: bool,
+    /// Set with the `reconnecting` state, which otherwise ends only when Core
+    /// returns on the candidate version: a Core that comes back on the old
+    /// version, reports none, or never returns would block checks forever.
+    reconnect_deadline: Option<tokio::time::Instant>,
+}
+impl Inner {
+    /// Leave `reconnecting` once Core is back on the candidate version, or once
+    /// that has taken too long. Every status, check and install settles first.
+    fn settle(&mut self, core_state: &Value) {
+        if self.core.state != "reconnecting" {
+            return;
+        }
+        if core_state["connected"] == true
+            && let Some(candidate) = &self.candidate
+            && core_state["coreVersion"]
+                .as_str()
+                .is_some_and(|v| version(v) >= version(&candidate.version))
+        {
+            self.core.state = "current".into();
+            self.core.can_check = true;
+            self.core.available_version = None;
+            self.core.identity = None;
+            self.core.can_install = false;
+            self.candidate = None;
+            self.reconnect_deadline = None;
+        } else if self
+            .reconnect_deadline
+            .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            self.candidate = None;
+            self.reconnect_deadline = None;
+            self.core.fail("hc reported a successful update, but Core has not come back on the updated version. Check again to see the version that is actually running before retrying.".into());
+        }
+    }
 }
 pub struct Updates {
     inner: Mutex<Inner>,
@@ -91,6 +129,7 @@ impl Updates {
                 },
                 candidate: None,
                 busy: false,
+                reconnect_deadline: None,
             }),
             socket: std::env::var_os("HERDR_CONNECTOR_CONTROL_SOCKET")
                 .map(PathBuf::from)
@@ -204,20 +243,7 @@ async fn snapshot_with_connector(app: &Shared, connector: Option<Component>) -> 
     if let Some(version) = core_state["coreVersion"].as_str() {
         inner.core.current_version = Some(version.into());
     }
-    if inner.core.state == "reconnecting"
-        && core_state["connected"] == true
-        && let Some(candidate) = &inner.candidate
-        && core_state["coreVersion"]
-            .as_str()
-            .is_some_and(|v| version(v) >= version(&candidate.version))
-    {
-        inner.core.state = "current".into();
-        inner.core.can_check = true;
-        inner.core.available_version = None;
-        inner.core.identity = None;
-        inner.core.can_install = false;
-        inner.candidate = None;
-    }
+    inner.settle(&core_state);
     json!({"connector":connector,"core":inner.core,"computer":core_state["core"]["name"].as_str().map(|s| s.chars().take(128).collect::<String>()),
         "policy":{"checks":"manual Core checks; connector launcher checks and installs every 30 seconds","coreChecks":"manual","connectorCheckSeconds":30,"automaticCoreUpdate":false,
         "frontend":"Hosted frontend updates are deployed by the server operator; this browser cannot replace the hosted service."}})
@@ -261,6 +287,8 @@ async fn check(
         Kind::Core => {
             let updates = app.core.component_updates.clone();
             let mut inner = updates.inner.lock().await;
+            let core_state = app.core.state.borrow().clone();
+            inner.settle(&core_state);
             if inner.busy || inner.core.state == "reconnecting" {
                 return Err(error(
                     StatusCode::CONFLICT,
@@ -327,6 +355,8 @@ async fn install(
         Kind::Core => {
             let updates = app.core.component_updates.clone();
             let mut inner = updates.inner.lock().await;
+            let core_state = app.core.state.borrow().clone();
+            inner.settle(&core_state);
             if inner.busy || inner.core.state == "reconnecting" {
                 return Err(error(
                     StatusCode::CONFLICT,
@@ -356,6 +386,8 @@ async fn install(
                 inner.busy = false;
                 match result {
                     Ok(()) => {
+                        inner.reconnect_deadline =
+                            Some(tokio::time::Instant::now() + RECONNECT_LIMIT);
                         inner.core.state = "reconnecting".into();
                         inner.core.instruction = Some("Core updated; waiting for its connection to return. Terminals are retained by hc.".into());
                     }
@@ -578,13 +610,15 @@ async fn install_core(
             "Core executable does not match the selected running Core; check again.".into(),
         );
     }
-    let output = tokio::process::Command::new(bin)
+    let mut update = tokio::process::Command::new(bin);
+    update
         .args(["update", "--json", "--version", &candidate.version])
         .env("HC_SOCKET", &core.path)
         .env_remove("HERDR_RELEASES_URL")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(std::process::Stdio::null());
+    let output = bounded_output(update, HC_UPDATE_LIMIT)
         .await
+        .ok_or("hc update did not finish in time and was stopped; its outcome is unknown. Check again to see the version that is actually running before retrying.")?
         .map_err(|_| "Cannot run hc update; check installation permissions.".to_owned())?;
     if !output.status.success() {
         let reply: Value = serde_json::from_slice(&output.stderr).unwrap_or(Value::Null);
@@ -612,10 +646,129 @@ async fn install_core(
     }
     Ok(())
 }
+/// A hung child must not keep the operation busy forever: past the limit it is
+/// killed (as it is when this future is dropped) and `None` is returned.
+async fn bounded_output(
+    mut command: tokio::process::Command,
+    limit: Duration,
+) -> Option<std::io::Result<std::process::Output>> {
+    tokio::time::timeout(limit, command.kill_on_drop(true).output())
+        .await
+        .ok()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Until its exec a child holds copies of every descriptor, including the file
+    // locks other tests take and expect to be released when they close them.
+    #[tokio::test]
+    #[ignore = "starts child processes; run alone: cargo test hung_update -- --ignored"]
+    async fn hung_update_command_is_stopped_at_its_limit() {
+        let mut hung = tokio::process::Command::new("sleep");
+        hung.arg("600");
+        let started = std::time::Instant::now();
+        assert!(
+            bounded_output(hung, Duration::from_millis(100))
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let mut quick = tokio::process::Command::new("sh");
+        quick.args(["-c", "echo done"]);
+        let output = bounded_output(quick, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.stdout, b"done\n");
+        assert!(
+            bounded_output(
+                tokio::process::Command::new("/nonexistent/hc"),
+                Duration::from_secs(30)
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn reconnecting_ends_on_the_new_version_or_at_its_deadline() {
+        let app = Arc::new(crate::App {
+            core: crate::core::Core::new("/nonexistent".into()),
+            auth: crate::auth::Auth::new("test-token".into(), None),
+            updates: crate::update::Updater::development(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test-token".parse().unwrap());
+        // As left by a successful install, `left` before its deadline.
+        let reconnecting = async |left: Duration| {
+            let mut inner = app.core.component_updates.inner.lock().await;
+            inner.core.state = "reconnecting".into();
+            inner.core.can_check = false;
+            inner.candidate = Some(CoreCandidate {
+                version: "0.1.20".into(),
+                identity: "core:test".into(),
+                bin: None,
+                core_identity: Value::Null,
+            });
+            inner.reconnect_deadline = Some(tokio::time::Instant::now() + left);
+        };
+        let check_core = || {
+            check(
+                State(app.clone()),
+                headers.clone(),
+                Json(Check {
+                    component: Kind::Core,
+                }),
+            )
+        };
+        // Core is back, but still on the old version (or reports none at all).
+        reconnecting(RECONNECT_LIMIT).await;
+        app.core.state.send_modify(|s| {
+            s["connected"] = true.into();
+            s["coreVersion"] = "0.1.18".into();
+        });
+        assert_eq!(snapshot(&app).await["core"]["state"], "reconnecting");
+        assert!(check_core().await.is_err());
+        assert_eq!(snapshot(&app).await["core"]["state"], "reconnecting");
+        reconnecting(Duration::ZERO).await;
+        let status = snapshot(&app).await;
+        assert_eq!(status["core"]["state"], "error");
+        assert_eq!(status["core"]["canCheck"], true);
+        assert_eq!(status["core"]["canInstall"], false);
+        assert!(
+            status["core"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Check again")
+        );
+        assert!(
+            app.core
+                .component_updates
+                .inner
+                .lock()
+                .await
+                .candidate
+                .is_none()
+        );
+        // Without any status poll in between, a check after the deadline is accepted.
+        reconnecting(Duration::ZERO).await;
+        let Json(status) = check_core().await.unwrap();
+        assert_eq!(status["core"]["state"], "checking");
+        // The expected outcome still wins before the deadline.
+        let updates = app.core.component_updates.clone();
+        while updates.inner.lock().await.busy {
+            tokio::task::yield_now().await;
+        }
+        reconnecting(RECONNECT_LIMIT).await;
+        app.core
+            .state
+            .send_modify(|s| s["coreVersion"] = "0.1.20".into());
+        let status = snapshot(&app).await;
+        assert_eq!(status["core"]["state"], "current");
+        assert_eq!(status["core"]["canCheck"], true);
+        assert!(updates.inner.lock().await.reconnect_deadline.is_none());
+    }
     #[test]
     fn versions_fail_closed() {
         assert_eq!(version("0.1.20"), Some([0, 1, 20]));

@@ -22,14 +22,29 @@ Use P-256 ECDSA SHA-256, raw SEC1 uncompressed 65-byte public keys and raw 64-by
 IEEE-P1363 signatures, encoded base64url without padding. Laptop identity is a
 persistent 32-byte private key in an owner-only state directory. Its `machineId`
 is base64url(SHA-256(public-key bytes)). Browser keys persist in IndexedDB using
-non-extractable WebCrypto private CryptoKeys. The initial pairing capability is
-32 random bytes, short-lived and consumed once; it is not the registration secret.
+non-extractable WebCrypto private CryptoKeys. The pairing capability is 32 random
+bytes; it is not the registration secret.
+
+The capability is deliberately long-lived and reusable: one secret per computer
+and channel, which does not expire and is not consumed by a pairing. It enrolls
+browser keys until the user rotates it, up to 64 keys; at that limit it is
+withdrawn until a rotation. Rotation replaces the secret, removes every browser
+key except the caller's, and ends the other browsers' sessions and any
+authentication in flight. The connector shows the capability as the private
+link/QR, and a paired browser can request the same link over its authenticated
+control channel (`POST /api/access/link`) to add another device. Possession of
+the link is therefore full access to that computer until it is rotated. Only
+one pairing is in flight at a time: a valid proof reserves the capability for
+its session, for at most 150 s.
 
 Pairing fragment contains JSON encoded base64url:
 
 ```
 {v:1,machineId,publicKey,secret,expiresAt}
 ```
+
+`expiresAt` is kept for wire compatibility and is always 9007199254740991 (the
+largest safe JavaScript integer): the capability has no time-based expiry.
 
 The containing URL provides the relay origin. Strip the fragment immediately;
 never send `secret` in a relay request, logs, telemetry, referrer or SDP.
@@ -42,13 +57,46 @@ is `{type:"register",machineId,publicKey,version,nonce,signature}`. Signature in
 herdr-register-v1\n<origin>\n<machineId>\n<relay-nonce>\n<version>
 ```
 
-Verify public key hashes to machineId; reject duplicate active registrations.
+Verify public key hashes to machineId. A verified registration for a computer
+that is already registered replaces it: the signature over this connection's
+nonce proves possession of the key, and the earlier socket is normally a dead
+one that has not timed out yet. The relay ends the earlier registration's
+sessions (`ended`), answers its waiting shared-pane requests as unavailable and
+closes its socket. Two live connectors with one identity displace each other;
+the connector backs off while its registrations keep being cut short.
 Browser joins with `{type:"join",machineId}`. Relay allocates a fresh sessionId
 and informs both endpoints using `{type:"session",sessionId,machineId}`.
 
 Endpoint messages use `{type:"signal",sessionId,payload:<JSON string>}`. Relay
 routes bounded opaque payloads only within that session. It must enforce bounded
 rooms/sessions/messages, per-connection rate limits, join deadlines and cleanup.
+
+- A forwarded `signal` message is at most 512 KiB as serialized, escaping
+  included; a larger one is an error for its sender only. A connector reads
+  relay messages up to 700 KiB. If a larger message is a `signal` with a usable
+  `sessionId`, the connector ends that session only; anything else that large
+  ends the relay connection.
+- Bytes queued towards one connection are bounded (1 MiB) in addition to the
+  global bound (64 MiB) and the 32-message queue, so a peer that stops reading
+  fails only sends to itself.
+- A join stays pending until the connector authorizes it, for at most 15 s. A
+  computer has four pending joins, and one client address at most two of them:
+  a further join from that address ends its own oldest pending join. When all
+  four are taken, a join from an address holding fewer than the address holding
+  the most ends that address's oldest pending join; otherwise it is refused.
+  Authorized sessions are not counted or ended by this.
+- `registered` adds `end: true` on a relay that understands
+  `{type:"end",sessionId,reason?:"busy"}` from a connector; a connector must not
+  send it otherwise. The relay then ends that session (`ended` to both), if it
+  is routed to that connector; an unknown session is ignored. A connector sends
+  it for a session it will not serve: with `reason:"busy"` when it already
+  serves four browsers, without a reason for an oversized signal, an overflowing
+  session queue or a refused enterprise grant. For `busy` the browser first
+  receives `{type:"error",message,code:"computer-busy"}`. Without `end` support
+  the connector drops the session and the browser waits out the join deadline.
+- A connector reconnects after 1 s, doubling to 30 s while connecting or
+  registering fails, and from 1 s again after a registration that lasted at
+  least 10 s.
 
 Auth payload (browser first):
 
@@ -65,8 +113,9 @@ herdr-auth-v1\n<origin>\n<machineId>\n<sessionId>\n<browser-public-key>\n<browse
 Pair proof = HMAC-SHA256(capability, transcript). Resume proof = browser ECDSA
 signature over the transcript. Laptop accepts only stored browser keys for resume.
 Laptop responds with a signed envelope and then asks the relay to authorize this
-session for short-lived TURN credentials. Pair capability is consumed and browser
-key persisted only after authenticated WebRTC establishment, not on arbitrary join.
+session for short-lived TURN credentials. The browser key is persisted (and the
+pairing reservation released) only after authenticated WebRTC establishment, not
+on arbitrary join; the capability itself remains valid for further browsers.
 
 All post-auth endpoint payloads are signed envelopes:
 
@@ -147,9 +196,9 @@ a new channel/connection epoch. Bound SCTP buffered amount to 512 KiB and wait a
 most two seconds for backpressure; terminal channels are separate from uploads.
 
 Control channel starts with `{type:"hello",protocolVersion:1,sessionId}` and the
-connector replies `{type:"ready",protocolVersion:1,version}`. Authenticate/consume
-pair capability and persist browser key before sending ready or opening any Core
-operation. The native peer layer handles hello; PeerService sees only subsequent
+connector replies `{type:"ready",protocolVersion:1,version}`. Authenticate, complete
+the pairing reservation and persist the browser key before sending ready or opening
+any Core operation. The native peer layer handles hello; PeerService sees only subsequent
 control messages.
 
 Terminal DataChannels are named `herdr-terminal-v1:<id>` and start with an attach

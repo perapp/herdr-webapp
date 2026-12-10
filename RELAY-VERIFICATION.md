@@ -389,7 +389,9 @@ five documented upstream files differ, plus the new adapter and patch notes.
 4. Public enrollment is not operator-approved account admission. An actor owning
    both endpoint roles can obtain session TURN credentials; decide admission and
    finite quotas before exposing resources. Behind a proxy, backend socket-IP
-   limits are shared proxy limits, not verified end-client IP limits.
+   limits are shared proxy limits unless the proxy is named with
+   `--trusted-proxy`; the client address is then the proxy's claim (unit-tested,
+   not verified against a deployed proxy).
 5. Enforce correct coturn secret ownership and verify configuration actually loaded
    before publishing ports. The image's non-root default cannot read an unrelated
    host-owned 0600 mount; never resolve that by making the secret world-readable.

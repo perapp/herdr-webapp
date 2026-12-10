@@ -58,10 +58,13 @@ struct Registration {
     connection_id: String,
     channel: String,
 }
+/// The durable state. Files written by earlier versions also carry a `baseline`
+/// of status words; it was never read back (an observer ignores everything
+/// until its first snapshot, which replaces the baseline), so it is accepted,
+/// ignored and gone after the next write.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Saved {
     registrations: Vec<Registration>,
-    baseline: HashMap<String, String>,
 }
 #[derive(Clone, Default)]
 struct OwnerPolicy {
@@ -75,7 +78,14 @@ pub struct Notifications {
     private_key: String,
     pub public_key: String,
     pub needs_snapshot: AtomicBool,
+    /// In memory; held only briefly and never across file IO.
     saved: Mutex<Saved>,
+    /// Serializes every change of `saved` together with its file write, so the
+    /// observer and deliveries reading `saved` never wait for an fsync.
+    writer: Arc<Mutex<()>>,
+    /// Last status word per terminal: what makes a transition new. Process-local
+    /// by nature, seeded by each snapshot; status changes cause no disk writes.
+    baseline: Mutex<HashMap<String, String>>,
     owners: tokio::sync::watch::Sender<OwnerPolicy>,
     seen: Mutex<ForegroundLeases>,
     // Exclusive process lock also prevents competing writers and duplicate deliveries.
@@ -113,6 +123,8 @@ impl Notifications {
             public_key,
             needs_snapshot: AtomicBool::new(false),
             saved: Mutex::new(saved),
+            writer: Arc::new(Mutex::new(())),
+            baseline: Mutex::new(HashMap::new()),
             owners: tokio::sync::watch::channel(OwnerPolicy::default()).0,
             seen: Mutex::new(HashMap::new()),
             _lock: lock,
@@ -134,6 +146,7 @@ impl Notifications {
     /// newly added grants never resurrect work queued before their revocation.
     pub async fn retain_owners(&self, owners: &[String]) -> Result<()> {
         let owners: BTreeSet<&str> = owners.iter().map(String::as_str).collect();
+        let writer = self.writer.clone().lock_owned().await;
         let mut saved = self.saved.lock().await;
         self.owners.send_modify(|policy| {
             policy.generation += 1;
@@ -163,7 +176,11 @@ impl Notifications {
             });
         // Fail closed in memory even when persistence fails. Startup must retry
         // reconciliation against durable Auth/Pairings before any observation.
-        self.save(&saved)
+        // Written even when nothing was pruned: rotation and startup are rare, and
+        // this is what repairs a file that an earlier failed write left stale.
+        let pruned = saved.clone();
+        drop(saved);
+        self.persist(writer, &pruned).await.map(drop)
     }
     pub async fn authorize_owner(&self, owner: &str) {
         let _saved = self.saved.lock().await;
@@ -183,10 +200,23 @@ impl Notifications {
             .as_ref()
             .map_or(Some(0), |grants| grants.get(owner).copied())
     }
-    fn save(&self, saved: &Saved) -> Result<()> {
+    /// Write the durable state (write, fsync, rename, directory fsync) on the
+    /// blocking pool, not a runtime worker. The writer guard travels with the
+    /// write and comes back with its success: a caller cancelled meanwhile then
+    /// cannot let a later write overtake this one and be replaced by older state.
+    async fn persist(
+        &self,
+        writer: tokio::sync::OwnedMutexGuard<()>,
+        saved: &Saved,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let bytes = serde_json::to_vec(saved)?;
         ensure!(bytes.len() <= 4 << 20, "notification state exceeds limit");
-        relay_crypto::write_private(&self.path, &bytes)
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            relay_crypto::write_private(&path, &bytes)?;
+            Ok(writer)
+        })
+        .await?
     }
     pub async fn observe(self: Arc<Self>, mut events: broadcast::Receiver<Observation>) {
         // No subscription snapshots or backlog may produce notifications.
@@ -232,25 +262,18 @@ impl Notifications {
                         self.request_snapshot(&mut events);
                         continue;
                     }
-                    let mut saved = self.saved.lock().await;
-                    saved.baseline.clear();
+                    let mut baseline = self.baseline.lock().await;
+                    baseline.clear();
                     for record in records {
                         if let Some(address) = record["address"].as_str().filter(|s| s.len() <= 512)
                         {
-                            saved.baseline.insert(address.into(), word(&record));
+                            baseline.insert(address.into(), word(&record));
                         }
                     }
-                    ready = self.save(&saved).is_ok();
-                    if !ready {
-                        self.request_snapshot(&mut events);
-                    }
+                    ready = true;
                 }
                 Observation::Removed(address) if ready => {
-                    let mut saved = self.saved.lock().await;
-                    if saved.baseline.remove(&address).is_some() && self.save(&saved).is_err() {
-                        ready = false;
-                        self.request_snapshot(&mut events);
-                    }
+                    self.baseline.lock().await.remove(&address);
                 }
                 Observation::Event { kind, record } if ready => {
                     let Some(address) = record["address"].as_str().filter(|s| s.len() <= 512)
@@ -259,28 +282,26 @@ impl Notifications {
                     };
                     let next = word(&record);
                     let registrations = {
-                        let mut saved = self.saved.lock().await;
-                        if saved.baseline.get(address) == Some(&next) {
-                            continue;
-                        }
-                        saved.baseline.insert(address.into(), next.clone());
-                        if saved.baseline.len() > 4096 {
-                            ready = false;
-                            self.request_snapshot(&mut events);
-                            continue;
-                        }
                         // Commit consumption BEFORE network IO: ambiguous failures are never retried.
-                        if self.save(&saved).is_err() {
+                        let mut baseline = self.baseline.lock().await;
+                        if baseline.get(address) == Some(&next) {
+                            continue;
+                        }
+                        baseline.insert(address.into(), next.clone());
+                        if baseline.len() > 4096 {
                             ready = false;
                             self.request_snapshot(&mut events);
                             continue;
                         }
+                        drop(baseline);
                         if kind != "status"
                             || !matches!(next.as_str(), "done" | "blocked" | "error")
                         {
                             continue;
                         }
-                        saved
+                        self.saved
+                            .lock()
+                            .await
                             .registrations
                             .iter()
                             .filter_map(|registration| {
@@ -363,12 +384,16 @@ impl Notifications {
             }
         };
         if let Ok(Ok(404 | 410)) = result {
-            let mut saved = self.saved.lock().await;
-            saved
-                .registrations
-                .retain(|r| r.subscription.endpoint != delivery.registration.subscription.endpoint);
+            let writer = self.writer.clone().lock_owned().await;
+            let pruned = {
+                let mut saved = self.saved.lock().await;
+                saved.registrations.retain(|r| {
+                    r.subscription.endpoint != delivery.registration.subscription.endpoint
+                });
+                saved.clone()
+            };
             // A failed cleanup does not replay this consumed delivery.
-            if self.save(&saved).is_err() {
+            if self.persist(writer, &pruned).await.is_err() {
                 self.needs_snapshot.store(true, Ordering::Release);
             }
         }
@@ -472,17 +497,16 @@ mod tests {
         }
         let observer = tokio::spawn(service.clone().observe(rx));
         wait_until(async || service.needs_snapshot.load(Ordering::Acquire)).await;
-        assert!(service.saved.lock().await.baseline.is_empty());
+        assert!(service.baseline.lock().await.is_empty());
         // Core's ordered publisher acknowledges the request then seeds current state.
         service.needs_snapshot.swap(false, Ordering::AcqRel);
         tx.send(Observation::Snapshot(vec![record("t1", "done")]))
             .unwrap();
         wait_until(async || {
             service
-                .saved
+                .baseline
                 .lock()
                 .await
-                .baseline
                 .get("t1")
                 .is_some_and(|v| v == "done")
         })
@@ -502,57 +526,43 @@ mod tests {
         assert_eq!(service.attempts.lock().await.len(), 1);
     }
     #[tokio::test]
-    async fn capacity_and_disk_failures_request_snapshot_and_recover_without_replay() {
-        for disk_failure in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let service = registered_service(dir.path()).await;
-            if disk_failure {
-                // Atomic replacement cannot replace a directory with the state file.
-                std::fs::create_dir(&service.path).unwrap();
-            }
-            let (tx, rx) = broadcast::channel(16);
-            let observer = tokio::spawn(service.clone().observe(rx));
-            let records = if disk_failure {
-                vec![record("t1", "working")]
-            } else {
-                (0..4097)
-                    .map(|i| record(&format!("t{i}"), "working"))
-                    .collect()
-            };
-            tx.send(Observation::Snapshot(records)).unwrap();
-            wait_until(async || service.needs_snapshot.load(Ordering::Acquire)).await;
-            assert!(service.attempts.lock().await.is_empty());
-            if disk_failure {
-                std::fs::remove_dir(&service.path).unwrap();
-            }
-            service.needs_snapshot.swap(false, Ordering::AcqRel);
-            tx.send(Observation::Event {
-                kind: "status".into(),
-                record: record("t1", "error"),
-            })
+    async fn capacity_overflow_requests_snapshot_and_recovers_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = registered_service(dir.path()).await;
+        let (tx, rx) = broadcast::channel(16);
+        let observer = tokio::spawn(service.clone().observe(rx));
+        let records = (0..4097)
+            .map(|i| record(&format!("t{i}"), "working"))
+            .collect();
+        tx.send(Observation::Snapshot(records)).unwrap();
+        wait_until(async || service.needs_snapshot.load(Ordering::Acquire)).await;
+        assert!(service.attempts.lock().await.is_empty());
+        service.needs_snapshot.swap(false, Ordering::AcqRel);
+        tx.send(Observation::Event {
+            kind: "status".into(),
+            record: record("t1", "error"),
+        })
+        .unwrap();
+        tx.send(Observation::Snapshot(vec![record("t1", "done")]))
             .unwrap();
-            tx.send(Observation::Snapshot(vec![record("t1", "done")]))
-                .unwrap();
-            wait_until(async || {
-                service
-                    .saved
-                    .lock()
-                    .await
-                    .baseline
-                    .get("t1")
-                    .is_some_and(|v| v == "done")
-            })
-            .await;
-            tx.send(Observation::Event {
-                kind: "status".into(),
-                record: record("t1", "blocked"),
-            })
-            .unwrap();
-            drop(tx);
-            observer.await.unwrap();
-            assert_eq!(service.attempts.lock().await.len(), 1);
-            assert!(!service.needs_snapshot.load(Ordering::Acquire));
-        }
+        wait_until(async || {
+            service
+                .baseline
+                .lock()
+                .await
+                .get("t1")
+                .is_some_and(|v| v == "done")
+        })
+        .await;
+        tx.send(Observation::Event {
+            kind: "status".into(),
+            record: record("t1", "blocked"),
+        })
+        .unwrap();
+        drop(tx);
+        observer.await.unwrap();
+        assert_eq!(service.attempts.lock().await.len(), 1);
+        assert!(!service.needs_snapshot.load(Ordering::Acquire));
     }
     #[tokio::test]
     async fn removal_churn_prunes_baseline_beyond_lifetime_capacity() {
@@ -569,9 +579,9 @@ mod tests {
                 record: record(&address, "working"),
             })
             .unwrap();
-            wait_until(async || service.saved.lock().await.baseline.contains_key(&address)).await;
+            wait_until(async || service.baseline.lock().await.contains_key(&address)).await;
             tx.send(Observation::Removed(address.clone())).unwrap();
-            wait_until(async || !service.saved.lock().await.baseline.contains_key(&address)).await;
+            wait_until(async || !service.baseline.lock().await.contains_key(&address)).await;
         }
         tx.send(Observation::Event {
             kind: "status".into(),
@@ -581,7 +591,7 @@ mod tests {
         drop(tx);
         observer.await.unwrap();
         assert!(!service.needs_snapshot.load(Ordering::Acquire));
-        assert_eq!(service.saved.lock().await.baseline.len(), 1);
+        assert_eq!(service.baseline.lock().await.len(), 1);
         assert_eq!(service.attempts.lock().await.len(), 1);
     }
     #[tokio::test]
@@ -600,7 +610,7 @@ mod tests {
             })
             .unwrap();
         }
-        wait_until(async || service.saved.lock().await.baseline.len() == 600).await;
+        wait_until(async || service.baseline.lock().await.len() == 600).await;
         assert!(service.attempts.lock().await.is_empty());
         drop(tx);
         gate.add_permits(DELIVERY_CONCURRENCY);
@@ -651,7 +661,8 @@ mod tests {
             saved
                 .registrations
                 .extend([keeper, revoked.clone(), legacy]);
-            service.save(&saved).unwrap();
+            relay_crypto::write_private(&service.path, &serde_json::to_vec(&*saved).unwrap())
+                .unwrap();
             revoked
         };
         std::fs::set_permissions(&service.path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -752,7 +763,7 @@ mod tests {
             .unwrap();
         }
         wait_until(async || {
-            service.saved.lock().await.baseline.len() == 20 && Arc::strong_count(&gate) > 2
+            service.baseline.lock().await.len() == 20 && Arc::strong_count(&gate) > 2
         })
         .await;
         service.keep_owner("bob").await.unwrap();
@@ -1247,7 +1258,7 @@ mod tests {
         drop(tx);
         service.clone().observe(rx).await;
         assert!(service.attempts.lock().await.is_empty());
-        assert_eq!(service.saved.lock().await.baseline["t2"], "done");
+        assert_eq!(service.baseline.lock().await["t2"], "done");
         // A delivery already queued before the visible heartbeat is also dropped.
         service
             .deliver(Delivery {
@@ -1374,13 +1385,100 @@ mod tests {
             "blocked"
         );
         drop(attempts);
-        let saved: Saved =
-            serde_json::from_slice(&relay_crypto::read_private(&service.path, 1 << 20).unwrap())
-                .unwrap();
-        assert_eq!(saved.baseline["t1"], "error");
+        // Status words live in memory only: observing wrote nothing, and a
+        // restart begins from the next snapshot, never from an old baseline.
+        assert_eq!(service.baseline.lock().await["t1"], "error");
+        assert!(!service.path.exists());
         drop(service);
         let reopened = Notifications::open(&dir.path().join("push")).unwrap();
-        assert_eq!(reopened.saved.lock().await.baseline["t1"], "error");
+        assert!(reopened.baseline.lock().await.is_empty());
+    }
+    #[tokio::test]
+    async fn status_changes_never_touch_the_state_file_and_old_baselines_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let push = dir.path().join("push");
+        // A file written by an earlier version, baseline included.
+        let service = registered_service(dir.path()).await;
+        let mut old = serde_json::to_value(&*service.saved.lock().await).unwrap();
+        old["baseline"] = json!({"t1":"done","gone":"working"});
+        relay_crypto::write_private(&service.path, &serde_json::to_vec(&old).unwrap()).unwrap();
+        drop(service);
+        let service = Notifications::open(&push).unwrap();
+        assert_eq!(service.saved.lock().await.registrations.len(), 1);
+        assert!(service.baseline.lock().await.is_empty());
+        // Unwritable storage (a file cannot atomically replace a directory)
+        // neither stops observation nor forces a resync.
+        std::fs::remove_file(&service.path).unwrap();
+        std::fs::create_dir(&service.path).unwrap();
+        let (tx, rx) = broadcast::channel(16);
+        tx.send(Observation::Snapshot(vec![record("t1", "working")]))
+            .unwrap();
+        for state in ["done", "working", "blocked"] {
+            tx.send(Observation::Event {
+                kind: "status".into(),
+                record: record("t1", state),
+            })
+            .unwrap();
+        }
+        tx.send(Observation::Removed("t1".into())).unwrap();
+        drop(tx);
+        service.clone().observe(rx).await;
+        assert_eq!(service.attempts.lock().await.len(), 2);
+        assert!(!service.needs_snapshot.load(Ordering::Acquire));
+        assert!(service.baseline.lock().await.is_empty());
+        assert!(std::fs::read_dir(&service.path).unwrap().next().is_none());
+        std::fs::remove_dir(&service.path).unwrap();
+        // The next durable change writes registrations only.
+        service.keep_owner("alice").await.unwrap();
+        let written: Value =
+            serde_json::from_slice(&relay_crypto::read_private(&service.path, 1 << 20).unwrap())
+                .unwrap();
+        assert_eq!(written["registrations"].as_array().unwrap().len(), 1);
+        assert!(written.get("baseline").is_none());
+    }
+    #[tokio::test]
+    async fn a_slow_or_abandoned_write_neither_blocks_readers_nor_is_overtaken() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = registered_service(dir.path()).await;
+        // A write in progress owns the writer guard, nothing else.
+        let writer = service.writer.clone().lock_owned().await;
+        let (tx, rx) = broadcast::channel(8);
+        tx.send(Observation::Snapshot(vec![])).unwrap();
+        tx.send(Observation::Event {
+            kind: "status".into(),
+            record: record("t1", "done"),
+        })
+        .unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), service.clone().observe(rx))
+            .await
+            .unwrap();
+        assert_eq!(service.attempts.lock().await.len(), 1);
+        // A second change waits for it instead of racing its rename.
+        let waiting = service.clone();
+        let second = tokio::spawn(async move { waiting.keep_owner("bob").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!second.is_finished());
+        assert!(!service.path.exists());
+        // The caller of the first is cancelled: its write still completes, and
+        // only then is the writer released.
+        let first = service.saved.lock().await.clone();
+        {
+            let abandoned = service.persist(writer, &first);
+            tokio::pin!(abandoned);
+            // Started, then dropped: polled exactly once. Whether the write is
+            // already done by then depends on the disk, and must not matter.
+            std::future::poll_fn(|cx| {
+                let _ = std::future::Future::poll(abandoned.as_mut(), cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        second.await.unwrap().unwrap();
+        let written: Saved =
+            serde_json::from_slice(&relay_crypto::read_private(&service.path, 1 << 20).unwrap())
+                .unwrap();
+        assert!(written.registrations.is_empty());
     }
 }
 
@@ -1520,8 +1618,8 @@ async fn register(
         if local {
             service.authorize_owner(&owner).await;
         }
-        let mut current = service.saved.lock().await;
-        let mut saved = current.clone();
+        let writer = service.writer.clone().lock_owned().await;
+        let mut saved = service.saved.lock().await.clone();
         ensure!(
             service.owner_allowed(&owner),
             "browser authorization revoked"
@@ -1540,8 +1638,9 @@ async fn register(
             ensure!(saved.registrations.len() < 256, "subscription limit");
             saved.registrations.push(registration);
         }
-        service.save(&saved)?;
-        *current = saved;
+        // Durable first, then visible; the writer guard is held until both are.
+        let _writer = service.persist(writer, &saved).await?;
+        *service.saved.lock().await = saved;
         Ok(())
     }
     .await;
@@ -1571,18 +1670,18 @@ async fn delete(
     };
     let service = authorized(&app, &headers)?;
     let owner = owner(extension, &app, &headers)?;
-    let mut current = service.saved.lock().await;
-    let mut saved = current.clone();
+    let writer = service.writer.clone().lock_owned().await;
+    let mut saved = service.saved.lock().await.clone();
     saved
         .registrations
         .retain(|r| r.owner != owner || r.subscription.endpoint != body.endpoint);
-    service.save(&saved).map_err(|_| {
+    let _writer = service.persist(writer, &saved).await.map_err(|_| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Private storage unavailable",
         )
     })?;
-    *current = saved;
+    *service.saved.lock().await = saved;
     service
         .seen
         .lock()

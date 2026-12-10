@@ -60,6 +60,17 @@ impl std::fmt::Display for Failure {
     }
 }
 impl std::error::Error for Failure {}
+/// The signing key for an ID token could not be obtained: the JWKS request
+/// failed or timed out, was throttled, or does not list the key yet. Nothing
+/// was verified, so this says nothing about the token or its user.
+#[derive(Debug)]
+struct KeyUnavailable;
+impl std::fmt::Display for KeyUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ID token signing key unavailable")
+    }
+}
+impl std::error::Error for KeyUnavailable {}
 
 #[derive(Serialize, Deserialize)]
 struct Extra {
@@ -232,10 +243,19 @@ impl Oidc {
 
     async fn tokens(&self, body: Value, nonce: Option<&str>) -> Result<Tokens, Failure> {
         let id_token = body["id_token"].as_str().ok_or(Failure::Unavailable)?;
+        // Okta answered and the token is still not accepted either way. But only
+        // a token checked against its signing key is a refusal; failing to get
+        // that key is an outage, and must not end an enrollment or a session.
         let identity = self
             .verify_id_token(id_token, nonce)
             .await
-            .map_err(|_| Failure::Rejected)?;
+            .map_err(|error| {
+                if error.is::<KeyUnavailable>() {
+                    Failure::Unavailable
+                } else {
+                    Failure::Rejected
+                }
+            })?;
         Ok(Tokens {
             identity,
             id_token: id_token.to_owned(),
@@ -358,6 +378,7 @@ impl Oidc {
         }
     }
 
+    /// Every failure here is `KeyUnavailable`: no key, so no verdict on the token.
     async fn key(&self, kid: &str) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut keys = self.keys.lock().await;
         if let Some(key) = keys.keys.get(kid) {
@@ -367,14 +388,16 @@ impl Oidc {
         ensure!(
             keys.fetched
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(60)),
-            "unknown ID token signing key"
+            KeyUnavailable
         );
         keys.fetched = Some(Instant::now());
-        let document = get_json(&self.http, &self.endpoints.jwks).await?;
+        let document = get_json(&self.http, &self.endpoints.jwks)
+            .await
+            .map_err(|_| KeyUnavailable)?;
         let mut fresh = HashMap::new();
         for key in document["keys"]
             .as_array()
-            .context("invalid JWKS")?
+            .ok_or(KeyUnavailable)?
             .iter()
             .take(32)
         {
@@ -390,14 +413,12 @@ impl Oidc {
             }
         }
         keys.keys = fresh;
-        keys.keys
-            .get(kid)
-            .cloned()
-            .context("unknown ID token signing key")
+        Ok(keys.keys.get(kid).cloned().ok_or(KeyUnavailable)?)
     }
 
     /// Signature, issuer, audience, expiry, issue time, nonce and the configured
-    /// authentication-context requirements. Any failure is a refusal.
+    /// authentication-context requirements. Any failure denies the token; only
+    /// `KeyUnavailable` (see `tokens`) is not a verdict on it.
     pub async fn verify_id_token(&self, token: &str, nonce: Option<&str>) -> Result<Identity> {
         ensure!(token.len() <= MAX_TOKEN, "ID token too large");
         let metadata =
@@ -530,6 +551,8 @@ pub mod mock {
         pub refresh: HashMap<String, String>,
         pub pending_devices: HashSet<String>,
         pub outage: bool,
+        /// The signing keys cannot be fetched, while the token endpoint answers.
+        pub jwks_outage: bool,
         pub amr: Vec<String>,
         pub next: u64,
     }
@@ -674,11 +697,17 @@ pub mod mock {
             "code_challenge_methods_supported":["S256"]}),
         )
     }
-    async fn keys(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    async fn keys(State(idp): State<Arc<Idp>>) -> (axum::http::StatusCode, Json<Value>) {
+        if idp.inner.lock().unwrap().jwks_outage {
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
         let parts = idp.key.public_key().to_components();
-        Json(
-            json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"test-key",
-            "n":URL_SAFE_NO_PAD.encode(parts.n),"e":URL_SAFE_NO_PAD.encode(parts.e)}]}),
+        (
+            axum::http::StatusCode::OK,
+            Json(
+                json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"test-key",
+                "n":URL_SAFE_NO_PAD.encode(parts.n),"e":URL_SAFE_NO_PAD.encode(parts.e)}]}),
+            ),
         )
     }
     /// Stands in for the interactive Okta page: `login_hint` selects the test user.
@@ -895,6 +924,81 @@ mod tests {
         assert!(matches!(
             oidc.refresh(&refresh).await,
             Err(Failure::Rejected)
+        ));
+    }
+    #[tokio::test]
+    async fn an_unobtainable_signing_key_is_an_outage_and_a_failed_check_is_a_refusal() {
+        let idp = Idp::start().await;
+        let oidc = Oidc::discover(&idp.policy("https://relay.example"), None)
+            .await
+            .unwrap();
+        let refresh = idp.issue_refresh("user-a");
+        // Okta issues the token, but its keys cannot be fetched: nothing was
+        // verified, so this must not look like a revoked user.
+        idp.inner.lock().unwrap().jwks_outage = true;
+        assert!(matches!(
+            oidc.refresh(&refresh).await,
+            Err(Failure::Unavailable)
+        ));
+        // Nor does the throttle that follows, even once the keys are back.
+        idp.inner.lock().unwrap().jwks_outage = false;
+        assert!(oidc.keys.lock().await.fetched.is_some());
+        assert!(matches!(
+            oidc.refresh(&refresh).await,
+            Err(Failure::Unavailable)
+        ));
+        // Direct verification still refuses the token in both cases.
+        assert!(
+            oidc.verify_id_token(&idp.token("user-a", Forge::default()), None)
+                .await
+                .is_err()
+        );
+        oidc.keys.lock().await.fetched = None;
+        assert_eq!(
+            oidc.refresh(&refresh)
+                .await
+                .ok()
+                .unwrap()
+                .identity
+                .principal
+                .sub,
+            "user-a"
+        );
+        // Against a fetched key, a wrong signature or claim remains a refusal.
+        for forged in [
+            Forge {
+                wrong_key: true,
+                ..Default::default()
+            },
+            Forge {
+                audience: Some("another-client"),
+                ..Default::default()
+            },
+            Forge {
+                expired: true,
+                ..Default::default()
+            },
+        ] {
+            let body = serde_json::json!({"id_token":idp.token("user-a", forged)});
+            assert!(matches!(
+                oidc.tokens(body, None).await,
+                Err(Failure::Rejected)
+            ));
+        }
+        // A key ID that the fetched document does not list was never checked.
+        oidc.keys.lock().await.fetched = None;
+        let good = idp.token("user-a", Forge::default());
+        let claims = good.split('.').nth(1).unwrap();
+        let unknown = format!(
+            "{}.{claims}.{}",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"rotated"}"#),
+            good.split('.').nth(2).unwrap()
+        );
+        assert!(oidc.verify_id_token(&unknown, None).await.is_err());
+        assert!(matches!(
+            oidc.tokens(serde_json::json!({"id_token":unknown}), None)
+                .await,
+            Err(Failure::Unavailable)
         ));
     }
     #[tokio::test]

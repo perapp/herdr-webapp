@@ -1,11 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rand::RngCore;
-use std::{
-    net::IpAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
-};
+use std::{net::IpAddr, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -44,6 +40,17 @@ pub struct Config {
     /// Exact external origin when behind an HTTPS reverse proxy (e.g. https://herdr.example).
     #[arg(long, global = true, env = "HERDR_WEB_PUBLIC_ORIGIN")]
     pub public_origin: Option<String>,
+    /// Address of a reverse proxy whose X-Forwarded-For names the real client
+    /// (repeatable). Without it every client behind the proxy shares the limits
+    /// meant for one address. Only name proxies that overwrite or append to that header.
+    #[arg(
+        long = "trusted-proxy",
+        global = true,
+        env = "HERDR_WEB_TRUSTED_PROXIES",
+        value_name = "IP",
+        value_delimiter = ','
+    )]
+    pub trusted_proxies: Vec<IpAddr>,
     /// Configuration file replacing the default user configuration. Not needed
     /// normally: /etc/herdr-webapp/config.toml and ~/.config/herdr-webapp/config.toml
     /// are discovered automatically, and system enterprise policy always applies.
@@ -268,39 +275,16 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).context("create private authentication token"),
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.permissions().mode() & 0o077 != 0
-            || meta.uid() != unsafe { libc::getuid() }
-        {
-            bail!(
-                "token file must be a regular, user-owned file with mode 0600: {}",
-                path.display()
-            );
-        }
-        use std::io::Read;
-        let mut token = String::new();
-        file.take(4097).read_to_string(&mut token)?;
-        let token = token.trim();
-        if token.len() < 32
-            || token.len() > 4096
-            || !token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        {
-            bail!("token file must contain 32–4096 URL-safe characters");
-        }
-        Ok(token.to_owned())
+        // The same check the session store repeats under its lock, so a file
+        // accepted here is never refused there under another name.
+        crate::auth::read_token_file(&path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     #[test]
     fn legacy_cli_version_is_package_and_display_is_explicit() {
         let version = Config::try_parse_from(["herdr-webapp", "--version"]).unwrap_err();
@@ -400,6 +384,54 @@ mod tests {
         )
         .unwrap();
         assert!(c.token().is_err());
+    }
+    #[test]
+    fn read_only_or_linked_token_is_refused_up_front_naming_the_token_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("token");
+        let c = Config::parse_from(["app", "--token-file", path.to_str().unwrap()]);
+        let t = c.token().unwrap();
+        // 0400 has no group/other bits, but rotation could never replace it.
+        for mode in [0o400, 0o640, 0o700] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let message = c.token().unwrap_err().to_string();
+            assert!(message.contains("token file") && message.contains("0600"));
+            assert!(message.contains(path.to_str().unwrap()));
+            assert!(!message.contains("session store") && !message.contains(&t));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&path, d.path().join("other")).unwrap();
+        assert!(c.token().is_err());
+        std::fs::remove_file(d.path().join("other")).unwrap();
+        // Exactly what the session store accepts for the same path.
+        assert_eq!(c.token().unwrap(), t);
+        assert_eq!(crate::auth::read_token_file(&path).unwrap(), t);
+    }
+    #[test]
+    fn trusted_proxies_are_explicit_repeatable_addresses() {
+        assert!(
+            Config::try_parse_from(["app"])
+                .unwrap()
+                .trusted_proxies
+                .is_empty()
+        );
+        let c = Config::try_parse_from([
+            "app",
+            "--trusted-proxy",
+            "127.0.0.1",
+            "--trusted-proxy",
+            "::1,10.0.0.2",
+        ])
+        .unwrap();
+        let expected: Vec<IpAddr> = ["127.0.0.1", "::1", "10.0.0.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(c.trusted_proxies, expected);
+        // Addresses only: a name or a network would widen trust silently.
+        for bad in ["proxy.example", "10.0.0.0/8", ""] {
+            assert!(Config::try_parse_from(["app", "--trusted-proxy", bad]).is_err());
+        }
     }
     #[test]
     fn token_symlink_is_refused() {

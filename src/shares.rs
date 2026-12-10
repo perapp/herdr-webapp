@@ -7,6 +7,10 @@
 //! nothing. A snapshot keeps the text taken when it was created, a live link
 //! reads the pane each time it is asked.
 //!
+//! A live link is bound to the pane it was made for, not to its address: after
+//! a Core reset, or a restart against another Core, `t1` is somebody else's
+//! pane. A link whose pane cannot be proven to be the same one has ended.
+//!
 //! The page is served from the application's own origin, so its content is
 //! untrusted input there: text is escaped, scripts and styles are fixed and
 //! hash-pinned, and the document is sandboxed into an opaque origin.
@@ -48,6 +52,13 @@ const FRESH: Duration = Duration::from_millis(900);
 /// Reconstructing alternate-screen history briefly scrolls the owner's pane.
 /// Keep that capture while following the screen; only try to rebuild it this often.
 const SCREEN_ONLY: Duration = Duration::from_secs(300);
+/// A pane that could not be read is not asked again for this long. Every
+/// failed call makes Core's client reconnect, and anyone holding the link can
+/// ask as often as they like.
+const ENDED_RETRY: Duration = Duration::from_secs(15);
+/// How long a reader waits for another reader's refresh before taking what was
+/// last seen. Core may take 30 s to give up; readers must not queue behind that.
+const REFRESH_WAIT: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 2000 });
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,12 +74,30 @@ struct Entry {
     text: Option<String>,
     #[serde(default)]
     updated: u64,
+    /// The pane a live link was made for. Links saved before this existed have
+    /// none and stay ended: binding them to whatever answers at the address
+    /// now would publish a pane nobody chose to share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pane: Option<Pane>,
     #[serde(skip)]
     seen: Option<Seen>,
+    /// When the pane last could not be read or was not the bound one.
+    #[serde(skip)]
+    failed: Option<Instant>,
     #[serde(skip)]
     screen_only: Option<Instant>,
     #[serde(skip)]
     refreshing: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+/// Core restarts addresses from `t1`, so the address is not an identity; the
+/// creation time is (as for live command catalogs), and so is the Core's own id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pane {
+    created_ms: u64,
+    /// Absent when that Core did not state one; then it must stay absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core: Option<String>,
 }
 #[derive(Clone)]
 struct Seen {
@@ -167,6 +196,7 @@ pub fn valid_token(token: &str) -> bool {
 pub fn valid_rev(rev: &str) -> bool {
     !rev.is_empty() && rev.len() <= 64 && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
+/// What may be kept and listed. Only an address is ever sent to Core.
 fn valid_terminal(terminal: &str) -> bool {
     !terminal.is_empty() && terminal.len() <= 512 && !terminal.chars().any(char::is_control)
 }
@@ -272,6 +302,23 @@ impl Shares {
         };
         Ok((bound(text), kind))
     }
+    /// Which pane the address names right now. Neither call changes anything.
+    async fn pane(core: &Core, terminal: &str) -> Result<Pane> {
+        let hello = core.call("hello", json!({"generation":1})).await?;
+        let record = core
+            .call("terminal.get", json!({"terminal":terminal}))
+            .await?;
+        Ok(Pane {
+            created_ms: record["created_ms"]
+                .as_u64()
+                .filter(|created| *created > 0)
+                .ok_or_else(|| anyhow::anyhow!("unidentified pane"))?,
+            core: hello["core"]["id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+                .map(str::to_owned),
+        })
+    }
     pub async fn create(
         &self,
         core: &Core,
@@ -279,7 +326,9 @@ impl Shares {
         title: &str,
         live: bool,
     ) -> Result<Value, ApiError> {
-        if !valid_terminal(terminal) {
+        // An address, as for live commands: a label or name could come to mean
+        // another pane later.
+        if !crate::commands::address(terminal) {
             return Err(error(StatusCode::BAD_REQUEST, "Invalid pane"));
         }
         if let Some(reason) = *self.unsupported.lock().unwrap() {
@@ -292,12 +341,21 @@ impl Shares {
             ));
         }
         // Core errors may contain paths or terminal text. Never reflect them.
-        let (text, kind) = Self::read(core, terminal, HISTORY).await.map_err(|_| {
+        let unreadable = |_| {
             error(
                 StatusCode::BAD_GATEWAY,
                 "This pane could not be read. Check that it is still open and try again.",
             )
-        })?;
+        };
+        // Identified before it is read: a snapshot never reads again and needs none.
+        let pane = if live {
+            Some(Self::pane(core, terminal).await.map_err(unreadable)?)
+        } else {
+            None
+        };
+        let (text, kind) = Self::read(core, terminal, HISTORY)
+            .await
+            .map_err(unreadable)?;
         let created = now();
         let entry = Entry {
             id: crate::relay_crypto::random_token(9),
@@ -308,6 +366,8 @@ impl Shares {
             created,
             updated: created,
             text: (!live).then(|| text.clone()),
+            pane,
+            failed: None,
             seen: live.then(|| Seen::refresh(None, text, kind)),
             screen_only: (live && kind != ReadKind::History).then(|| Instant::now() + SCREEN_ONLY),
             refreshing: Default::default(),
@@ -368,15 +428,21 @@ impl Shares {
         };
         // Coalesce readers so simultaneous polls cannot queue more scroll probes
         // or replace a freshly stitched transcript with an older screen read.
+        // The wait is bounded: this is unauthenticated, and one reader stuck on
+        // an unresponsive Core must not collect a queue of 30-second waits.
         let refreshing = entry.refreshing.clone();
+        let mut busy = false;
         let _refresh = if entry.text.is_none() {
-            let guard = refreshing.lock().await;
+            let guard = tokio::time::timeout(REFRESH_WAIT, refreshing.lock())
+                .await
+                .ok();
+            busy = guard.is_none();
             let entries = self.entries.lock().unwrap();
             let Some(current) = entries.iter().find(|e| e.id == entry.id) else {
                 return Public::Missing;
             };
             entry = current.clone();
-            Some(guard)
+            guard
         } else {
             None
         };
@@ -394,12 +460,33 @@ impl Shares {
         } else if let Some(seen) = entry.seen.as_ref().filter(|s| s.at.elapsed() < FRESH) {
             page.text.clone_from(&seen.text);
             page.updated = seen.updated;
+        } else if busy || entry.failed.is_some_and(|at| at.elapsed() < ENDED_RETRY) {
+            // No call to Core: what was last seen, or the ended state.
+            if let Some(seen) = &entry.seen {
+                page.text.clone_from(&seen.text);
+                page.updated = seen.updated;
+            }
+            page.ended = entry.failed.is_some() || entry.seen.is_none();
         } else {
             let screen_only = entry
                 .screen_only
                 .is_some_and(|until| until > Instant::now());
-            let read =
-                Self::read(core, &entry.terminal, if screen_only { 0 } else { HISTORY }).await;
+            // Prove it is still the shared pane before reading: a read can
+            // scroll the pane, and another pane's text must never be fetched.
+            let read = match &entry.pane {
+                Some(bound) if crate::commands::address(&entry.terminal) => {
+                    match Self::pane(core, &entry.terminal).await {
+                        Ok(now) if now == *bound => {
+                            Self::read(core, &entry.terminal, if screen_only { 0 } else { HISTORY })
+                                .await
+                        }
+                        Ok(_) => Err(anyhow::anyhow!("another pane has this address")),
+                        Err(e) => Err(e),
+                    }
+                }
+                // Saved before links were bound to a pane: never read again.
+                _ => Err(anyhow::anyhow!("unbound link")),
+            };
             let mut entries = self.entries.lock().unwrap();
             let Some(current) = entries.iter_mut().find(|e| e.id == entry.id) else {
                 return Public::Missing;
@@ -410,18 +497,21 @@ impl Shares {
                     page.updated = seen.updated;
                     page.text.clone_from(&seen.text);
                     current.seen = Some(seen);
+                    current.failed = None;
                     if !screen_only {
                         current.screen_only =
                             (kind != ReadKind::History).then(|| Instant::now() + SCREEN_ONLY);
                     }
                 }
                 Err(_) => {
-                    // The pane was closed, or Core is away: keep what was last shown.
+                    // The pane was closed or replaced, or Core is away: keep what
+                    // was last shown, and do not ask again for a while.
                     if let Some(seen) = &entry.seen {
                         page.text.clone_from(&seen.text);
                         page.updated = seen.updated;
                     }
                     page.ended = true;
+                    current.failed = Some(Instant::now());
                 }
             }
         }
@@ -737,6 +827,8 @@ mod tests {
             created: 7,
             updated: 7,
             text: Some(text.into()),
+            pane: None,
+            failed: None,
             seen: None,
             screen_only: None,
             refreshing: Default::default(),
@@ -745,71 +837,148 @@ mod tests {
         token
     }
 
-    #[tokio::test]
-    async fn live_history_survives_screen_reads_and_failed_reconstruction() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("core.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let core = Core::new(path);
-        let shares = store(dir.path());
-        let server = tokio::spawn(async move {
-            let (io, _) = listener.accept().await.unwrap();
-            let mut io = BufReader::new(io);
-            for (method, lines, result) in [
-                ("hello", 0, json!({"generation":1})),
-                (
-                    "terminal.read",
-                    HISTORY,
-                    json!({"how":"stitched","text":"old message\noriginal screen"}),
-                ),
-                (
-                    "terminal.read",
-                    0,
-                    json!({"how":"screen","text":"original screen"}),
-                ),
-                (
-                    "terminal.read",
-                    0,
-                    json!({"how":"screen","text":"redrawn screen"}),
-                ),
-                (
-                    "terminal.read",
-                    HISTORY,
-                    json!({"how":"screen","text":"busy screen","why":"working"}),
-                ),
-                (
-                    "terminal.read",
-                    HISTORY,
-                    json!({"how":"stitched","text":"old message\nnew message\ncurrent screen"}),
-                ),
-                (
-                    "terminal.read",
-                    HISTORY,
-                    json!({"how":"history","text":"shell history\nshell prompt"}),
-                ),
-            ] {
-                let mut line = String::new();
-                io.read_line(&mut line).await.unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], method);
-                if method == "terminal.read" {
-                    assert_eq!(request["params"]["lines"], lines);
+    /// A stand-in Core on a private socket: scripted reads, a pane whose
+    /// identity can change under the same address, and a log of what was asked.
+    struct FakeCore {
+        core_id: Mutex<Value>,
+        /// `None`: the address names no pane.
+        created_ms: Mutex<Option<u64>>,
+        reads: Mutex<std::collections::VecDeque<Value>>,
+        calls: Mutex<Vec<String>>,
+        /// While true, `terminal.read` is not answered.
+        hold: tokio::sync::watch::Sender<bool>,
+    }
+    impl FakeCore {
+        fn start(
+            dir: &std::path::Path,
+            reads: Vec<Value>,
+        ) -> (std::sync::Arc<Self>, std::sync::Arc<Core>) {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let path = dir.join("core.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let fake = std::sync::Arc::new(Self {
+                core_id: Mutex::new(json!("core-a")),
+                created_ms: Mutex::new(Some(100)),
+                reads: Mutex::new(reads.into()),
+                calls: Mutex::new(Vec::new()),
+                hold: tokio::sync::watch::channel(false).0,
+            });
+            let served = fake.clone();
+            tokio::spawn(async move {
+                // Core's client reconnects after every failed call.
+                while let Ok((io, _)) = listener.accept().await {
+                    let fake = served.clone();
+                    tokio::spawn(async move {
+                        let mut io = BufReader::new(io);
+                        let mut line = String::new();
+                        while io.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                            let request: Value = serde_json::from_str(&line).unwrap();
+                            line.clear();
+                            let method = request["method"].as_str().unwrap();
+                            // The connection handshake is not a call of ours.
+                            if !(method == "hello" && request["params"]["framed"].is_boolean()) {
+                                fake.calls.lock().unwrap().push(match method {
+                                    "terminal.read" => {
+                                        format!("terminal.read {}", request["params"]["lines"])
+                                    }
+                                    other => other.to_owned(),
+                                });
+                            }
+                            let result = match method {
+                                "hello" => Ok(
+                                    json!({"generation":1,"core":{"id":*fake.core_id.lock().unwrap()}}),
+                                ),
+                                "terminal.get" => match *fake.created_ms.lock().unwrap() {
+                                    Some(created) => Ok(
+                                        json!({"address":request["params"]["terminal"],"created_ms":created}),
+                                    ),
+                                    None => Err("no such terminal"),
+                                },
+                                "terminal.read" => {
+                                    let mut held = fake.hold.subscribe();
+                                    let _ = held.wait_for(|held| !*held).await;
+                                    Ok(fake
+                                        .reads
+                                        .lock()
+                                        .unwrap()
+                                        .pop_front()
+                                        .unwrap_or(json!({"how":"history","text":"plain"})))
+                                }
+                                _ => Err("unexpected"),
+                            };
+                            let response = match result {
+                                Ok(result) => json!({"id":request["id"],"result":result}),
+                                Err(message) => {
+                                    json!({"id":request["id"],"error":{"message":message}})
+                                }
+                            };
+                            if io
+                                .get_mut()
+                                .write_all(format!("{response}\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
                 }
-                let response = json!({"id":request["id"],"result":result});
-                io.get_mut()
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-        });
-        let share = shares.create(&core, "t1", "agent", true).await.unwrap();
-        let token = share["share"]["path"]
+            });
+            (fake, Core::new(path))
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn read_calls(&self) -> Vec<String> {
+            let mut calls = self.calls();
+            calls.retain(|call| call.starts_with("terminal.read"));
+            calls
+        }
+    }
+    fn token_of(share: &Value) -> String {
+        share["share"]["path"]
             .as_str()
             .unwrap()
             .strip_prefix("share/")
-            .unwrap();
+            .unwrap()
+            .to_owned()
+    }
+    /// The next request reads again instead of sharing the last read or failure.
+    fn expire(shares: &Shares) {
+        for entry in shares.entries.lock().unwrap().iter_mut() {
+            if let Some(seen) = entry.seen.as_mut() {
+                seen.at = Instant::now() - FRESH;
+            }
+            if entry.failed.is_some() {
+                entry.failed = Some(Instant::now() - ENDED_RETRY);
+            }
+        }
+    }
+    async fn page(shares: &Shares, core: &Core, token: &str) -> Page {
+        match shares.public(core, token, None).await {
+            Public::Page(page) => page,
+            _ => panic!("expected a page"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_history_survives_screen_reads_and_failed_reconstruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares = store(dir.path());
+        let (fake, core) = FakeCore::start(
+            dir.path(),
+            vec![
+                json!({"how":"stitched","text":"old message\noriginal screen"}),
+                json!({"how":"screen","text":"original screen"}),
+                json!({"how":"screen","text":"redrawn screen"}),
+                json!({"how":"screen","text":"busy screen","why":"working"}),
+                json!({"how":"stitched","text":"old message\nnew message\ncurrent screen"}),
+                json!({"how":"history","text":"shell history\nshell prompt"}),
+            ],
+        );
+        let share = shares.create(&core, "t1", "agent", true).await.unwrap();
+        let token = token_of(&share);
+        let token = token.as_str();
         for (retry_history, expected) in [
             (false, "old message\noriginal screen"),
             (
@@ -840,7 +1009,191 @@ mod tests {
                 Public::Unchanged
             ));
         }
-        server.await.unwrap();
+        // History is rebuilt only when due; otherwise just the screen is read.
+        assert_eq!(
+            fake.read_calls(),
+            [2000, 0, 0, 2000, 2000, 2000].map(|lines| format!("terminal.read {lines}"))
+        );
+        assert!(fake.reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_live_link_follows_its_pane_not_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares = store(dir.path());
+        let (fake, core) = FakeCore::start(dir.path(), vec![]);
+        // Only an address is accepted: a label or name can be given to another pane.
+        for terminal in ["reviewer", "bad\nname", "t1 ", "T1", "box/../t1", "/t1", ""] {
+            let refused = shares.create(&core, terminal, "x", true).await;
+            assert_eq!(
+                refused.unwrap_err().0,
+                StatusCode::BAD_REQUEST,
+                "{terminal:?}"
+            );
+        }
+        assert!(fake.calls().is_empty());
+        // A pane that cannot be identified cannot be shared live.
+        *fake.created_ms.lock().unwrap() = None;
+        assert!(shares.create(&core, "t1", "x", true).await.is_err());
+        assert!(fake.read_calls().is_empty());
+        assert_eq!(shares.list()["shares"], json!([]));
+        *fake.created_ms.lock().unwrap() = Some(100);
+
+        let token = token_of(&shares.create(&core, "t1", "agent", true).await.unwrap());
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("shares.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved["shares"][0]["pane"],
+            json!({"createdMs":100,"core":"core-a"})
+        );
+        expire(&shares);
+        let live = page(&shares, &core, &token).await;
+        assert!(!live.ended && live.text == "plain");
+
+        // Core was reset: `t1` is now another pane. It is never read.
+        for (created, id) in [(200, "core-a"), (100, "core-b")] {
+            *fake.created_ms.lock().unwrap() = Some(created);
+            *fake.core_id.lock().unwrap() = json!(id);
+            fake.reads
+                .lock()
+                .unwrap()
+                .push_back(json!({"how":"history","text":"somebody else's secrets"}));
+            expire(&shares);
+            let reads = fake.read_calls().len();
+            let ended = page(&shares, &core, &token).await;
+            assert!(ended.ended && ended.text == "plain", "{created} {id}");
+            assert_eq!(fake.read_calls().len(), reads);
+            fake.reads.lock().unwrap().clear();
+        }
+        // A Core that stated an id must keep stating it.
+        *fake.core_id.lock().unwrap() = Value::Null;
+        expire(&shares);
+        assert!(page(&shares, &core, &token).await.ended);
+        // The same pane on the same Core again (the Core was only away).
+        *fake.core_id.lock().unwrap() = json!("core-a");
+        expire(&shares);
+        assert!(!page(&shares, &core, &token).await.ended);
+
+        // The binding is what survives a restart; the address alone does not.
+        drop(shares);
+        *fake.created_ms.lock().unwrap() = Some(300);
+        let shares = store(dir.path());
+        let reads = fake.read_calls().len();
+        let ended = page(&shares, &core, &token).await;
+        assert!(ended.ended && ended.text.is_empty());
+        assert_eq!(fake.read_calls().len(), reads);
+        *fake.created_ms.lock().unwrap() = Some(100);
+        expire(&shares);
+        assert!(!page(&shares, &core, &token).await.ended);
+
+        // A link saved before bindings existed shows nothing and asks nothing,
+        // although a pane answers at its address.
+        drop(shares);
+        let path = dir.path().join("shares.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["shares"][0].as_object_mut().unwrap().remove("pane");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let shares = store(dir.path());
+        let calls = fake.calls().len();
+        for _ in 0..2 {
+            let legacy = page(&shares, &core, &token).await;
+            assert!(legacy.live && legacy.ended && legacy.text.is_empty());
+            expire(&shares);
+        }
+        assert_eq!(fake.calls().len(), calls);
+        // It is still listed, so its owner can stop it.
+        assert_eq!(shares.revoke(None).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_pane_is_not_asked_again_and_readers_do_not_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares = store(dir.path());
+        let (fake, core) = FakeCore::start(dir.path(), vec![]);
+        let token = token_of(&shares.create(&core, "t1", "agent", true).await.unwrap());
+        // The pane is closed. One reader finds out; the rest are told.
+        *fake.created_ms.lock().unwrap() = None;
+        expire(&shares);
+        let ended = page(&shares, &core, &token).await;
+        assert!(ended.ended && ended.text == "plain");
+        let calls = fake.calls().len();
+        for _ in 0..5 {
+            // A page that polls with its revision, and one that does not.
+            assert!(matches!(
+                shares.public(&core, &token, Some(&ended.rev)).await,
+                Public::Unchanged
+            ));
+            assert!(page(&shares, &core, &token).await.ended);
+            // Past the 900 ms that successful reads are shared for.
+            if let Some(seen) = shares.entries.lock().unwrap()[0].seen.as_mut() {
+                seen.at = Instant::now() - FRESH;
+            }
+        }
+        assert_eq!(fake.calls().len(), calls, "a failure must be remembered");
+        // Asked again only after the retry interval; a returned pane is live again.
+        *fake.created_ms.lock().unwrap() = Some(100);
+        assert!(page(&shares, &core, &token).await.ended);
+        expire(&shares);
+        assert!(!page(&shares, &core, &token).await.ended);
+        assert!(fake.calls().len() > calls);
+
+        // Core stops answering. One reader waits for it; others get the last
+        // text promptly instead of queueing behind that reader.
+        fake.hold.send_replace(true);
+        expire(&shares);
+        let reads = fake.read_calls().len();
+        let stuck = {
+            let (shares, core, token) = (shares.clone(), core.clone(), token.clone());
+            tokio::spawn(async move { page(&shares, &core, &token).await })
+        };
+        while fake.read_calls().len() == reads {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = Instant::now();
+        for _ in 0..3 {
+            let waiting =
+                tokio::time::timeout(Duration::from_secs(5), page(&shares, &core, &token))
+                    .await
+                    .expect("a reader queued behind an unresponsive Core");
+            assert!(!waiting.ended && waiting.text == "plain");
+        }
+        assert!(started.elapsed() >= REFRESH_WAIT);
+        assert_eq!(fake.read_calls().len(), reads + 1);
+        assert!(!stuck.is_finished());
+        fake.reads
+            .lock()
+            .unwrap()
+            .push_back(json!({"how":"history","text":"answered"}));
+        fake.hold.send_replace(false);
+        assert_eq!(stuck.await.unwrap().text, "answered");
+        // A link with nothing to show yet reports ended rather than waiting.
+        fake.hold.send_replace(true);
+        {
+            let mut entries = shares.entries.lock().unwrap();
+            entries[0].seen = None;
+        }
+        let reads = fake.read_calls().len();
+        let stuck = {
+            let (shares, core, token) = (shares.clone(), core.clone(), token.clone());
+            tokio::spawn(async move { page(&shares, &core, &token).await })
+        };
+        while fake.read_calls().len() == reads {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let waiting = page(&shares, &core, &token).await;
+        assert!(waiting.ended && waiting.text.is_empty());
+        fake.hold.send_replace(false);
+        assert!(!stuck.await.unwrap().ended);
+    }
+
+    #[test]
+    fn the_page_script_slows_down_once_a_link_has_ended() {
+        // The page is fixed text pinned by hash: assert the behaviour it encodes.
+        assert!(SCRIPT.contains("const LIVE = 2000, ENDED = 30000;"));
+        assert!(SCRIPT.contains("data.ended === '1' ? Math.max(delay, ENDED) : delay"));
+        let pin = STANDARD.encode(Sha256::digest(SCRIPT.as_bytes()));
+        assert!(policy().contains(&format!("script-src 'sha256-{pin}'")));
     }
 
     #[tokio::test]
@@ -905,6 +1258,10 @@ mod tests {
             let mut entries = shares.entries.lock().unwrap();
             entries[0].live = true;
             entries[0].text = None;
+            entries[0].pane = Some(Pane {
+                created_ms: 1,
+                core: None,
+            });
             entries[0].seen = Some(Seen {
                 at: Instant::now() - Duration::from_secs(5),
                 text: "last words".into(),

@@ -41,7 +41,7 @@ impl Budget {
         {
             return Err(error(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Image staging budget reached for this server run; remove staged files before restarting the server",
+                "File staging budget reached for this server run; remove staged files before restarting the server",
             ));
         }
         self.terminals.insert(terminal.to_owned(), used + bytes);
@@ -70,6 +70,9 @@ pub fn routes() -> Router<Shared> {
 #[serde(deny_unknown_fields)]
 struct UploadQuery {
     terminal: String,
+    /// The file's own name. Absent means an image named by its checked format,
+    /// which is all that clients before generic attachments ever send.
+    name: Option<String>,
 }
 
 async fn handle(
@@ -93,6 +96,13 @@ async fn handle(
     {
         return Err(error(StatusCode::BAD_REQUEST, "Invalid terminal address"));
     }
+    if query
+        .name
+        .as_ref()
+        .is_some_and(|n| n.is_empty() || n.len() > 255 || n.chars().any(char::is_control))
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid file name"));
+    }
     if headers
         .get(header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
@@ -100,7 +110,7 @@ async fn handle(
     {
         return Err(error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Send raw image bytes as application/octet-stream",
+            "Send raw file bytes as application/octet-stream",
         ));
     }
     if headers.contains_key(header::CONTENT_ENCODING) {
@@ -117,13 +127,13 @@ async fn handle(
     {
         return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Images must be at most 8 MiB",
+            "Attachments must be at most 8 MiB",
         ));
     }
     let _slot = uploads.slots.try_acquire().map_err(|_| {
         error(
             StatusCode::TOO_MANY_REQUESTS,
-            "Two image uploads are already in progress; wait before trying again",
+            "Two uploads are already in progress; wait before trying again",
         )
     })?;
     let bytes = tokio::time::timeout(
@@ -131,7 +141,7 @@ async fn handle(
         to_bytes(request.into_body(), MAX_BYTES),
     )
     .await
-    .map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "Image body upload timed out"))?
+    .map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "Upload timed out"))?
     .map_err(|e| {
         use std::error::Error;
         if e.source()
@@ -139,26 +149,37 @@ async fn handle(
         {
             error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "Images must be at most 8 MiB",
+                "Attachments must be at most 8 MiB",
             )
         } else {
-            error(StatusCode::BAD_REQUEST, "Could not read image body")
+            error(StatusCode::BAD_REQUEST, "Could not read the uploaded file")
         }
     })?;
-    let ext = image_extension(&bytes).ok_or_else(|| {
-        error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Expected a PNG, JPEG, GIF or WebP image with a valid header",
-        )
-    })?;
+    // A named upload is any file: it is staged for a program to read and never
+    // executed or interpreted here. Unnamed ones stay images with a checked header.
+    let name = match &query.name {
+        Some(_) if bytes.is_empty() => {
+            return Err(error(StatusCode::BAD_REQUEST, "The file is empty"));
+        }
+        Some(name) => staged_name(name),
+        None => {
+            let ext = image_extension(&bytes).ok_or_else(|| {
+                error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Expected a PNG, JPEG, GIF or WebP image with a valid header",
+                )
+            })?;
+            format!("{}.{ext}", uuid::Uuid::new_v4())
+        }
+    };
     uploads
         .budget
         .lock()
         .unwrap()
         .charge(&query.terminal, bytes.len())?;
-    let result = app.core.call("terminal.put", json!({"terminal":query.terminal,"name":format!("{}.{}", uuid::Uuid::new_v4(), ext),"data":STANDARD.encode(&bytes)})).await
+    let result = app.core.call("terminal.put", json!({"terminal":query.terminal,"name":name,"data":STANDARD.encode(&bytes)})).await
         // Do not echo native errors: they can contain arbitrary peer data or request contents.
-        .map_err(|_| error(StatusCode::BAD_GATEWAY, "Core could not confirm image staging (terminal.put may be unsupported or unavailable). The upload may already exist; no automatic retry was made"))?;
+        .map_err(|_| error(StatusCode::BAD_GATEWAY, "Core could not confirm file staging (terminal.put may be unsupported or unavailable). The upload may already exist; no automatic retry was made"))?;
     let path = result["path"].as_str().filter(|p| valid_path(p));
     if result["bytes"].as_u64() != Some(bytes.len() as u64) || path.is_none() {
         return Err(error(
@@ -176,6 +197,41 @@ fn valid_path(path: &str) -> bool {
         && !path.chars().any(char::is_control)
         && !path.split('/').any(|part| matches!(part, "." | ".."))
         && !path.ends_with('/')
+}
+
+/// The client's file name as a plain name that is safe beside any terminal on
+/// any machine: its last path component, ASCII letters, digits, `.`, `-` and
+/// `_` only, no leading dot, and short. The extension survives, because that
+/// is what tells a program how to read the file. Core makes the name unique.
+fn staged_name(name: &str) -> String {
+    const MAX: usize = 96;
+    const MAX_EXTENSION: usize = 16;
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let safe: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = safe.trim_start_matches('.');
+    let (stem, extension) = match safe.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty() && !extension.is_empty() && extension.len() <= MAX_EXTENSION =>
+        {
+            (stem, Some(extension))
+        }
+        _ => (safe, None),
+    };
+    let stem = &stem[..stem.len().min(MAX - extension.map_or(0, |e| e.len() + 1))];
+    match (stem.is_empty(), extension) {
+        (true, _) => "file".into(),
+        (false, Some(extension)) => format!("{stem}.{extension}"),
+        (false, None) => stem.into(),
+    }
 }
 
 // Basic container/header checks, not a full image decoder. Image bytes are never executed.
@@ -317,6 +373,100 @@ mod tests {
         for p in ["", "relative.png", "/tmp/../x", "/tmp/x\n", "/tmp/"] {
             assert!(!valid_path(p));
         }
+    }
+    #[test]
+    fn a_file_keeps_a_safe_form_of_its_own_name() {
+        for (given, staged) in [
+            ("notes.txt", "notes.txt"),
+            ("Meeting notes (final).md", "Meeting_notes__final_.md"),
+            ("../../etc/passwd", "passwd"),
+            ("C:\\Users\\me\\report.PDF", "report.PDF"),
+            ("archive.tar.gz", "archive.tar.gz"),
+            (".bashrc", "bashrc"),
+            ("Makefile", "Makefile"),
+            ("räksmörgås.csv", "r_ksm_rg_s.csv"),
+            ("..", "file"),
+            ("/", "file"),
+            ("-rf", "-rf"),
+        ] {
+            assert_eq!(staged_name(given), staged, "{given}");
+        }
+        // Long names keep their extension; an overlong "extension" is not one.
+        let long = staged_name(&format!("{}.json", "a".repeat(300)));
+        assert!(long.len() == 96 && long.ends_with(".json"));
+        let long = staged_name(&format!("x.{}", "b".repeat(300)));
+        assert_eq!(long.len(), 96);
+    }
+    #[tokio::test]
+    async fn a_named_upload_is_any_file_and_an_unnamed_one_stays_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let text = b"plain text, not an image\n".to_vec();
+        let staged = text.clone();
+        let mock = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(io);
+            for index in 0..2 {
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let mut payload = if index == 0 {
+                    json!({"result":{"generation":1}})
+                } else {
+                    assert_eq!(req["method"], "terminal.put");
+                    assert_eq!(req["params"]["name"], "my_notes.txt");
+                    assert_eq!(
+                        STANDARD
+                            .decode(req["params"]["data"].as_str().unwrap())
+                            .unwrap(),
+                        staged
+                    );
+                    json!({"result":{"path":"/state/files/t1/my_notes.txt","bytes":staged.len()}})
+                };
+                payload["id"] = req["id"].clone();
+                io.get_mut()
+                    .write_all(format!("{payload}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let router = crate::router(app(Core::new(path)));
+        let named = |name: &str, body: Vec<u8>| {
+            Request::post(format!("/api/attachments?terminal=t1&name={name}"))
+                .header("authorization", format!("Bearer {}", "a".repeat(64)))
+                .header("host", "localhost:8001")
+                .header("origin", "http://localhost:8001")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Refused before Core is asked anything.
+        for (name, body, status) in [
+            ("notes.txt", vec![], 400),
+            ("", text.clone(), 400),
+            ("a%0Ab.txt", text.clone(), 400),
+            (&"n".repeat(256), text.clone(), 400),
+        ] {
+            let response = router.clone().oneshot(named(name, body)).await.unwrap();
+            assert_eq!(response.status(), status, "{name}");
+        }
+        let response = router
+            .clone()
+            .oneshot(request(vec![]).body(Body::from(text.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 415);
+        let response = router
+            .oneshot(named("../my%20notes.txt", text.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let result: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["path"], "/state/files/t1/my_notes.txt");
+        assert_eq!(result["bytes"], text.len());
+        mock.await.unwrap();
     }
     #[tokio::test]
     async fn auth_origin_body_limits_and_concurrency() {

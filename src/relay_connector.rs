@@ -48,6 +48,70 @@ const MESSAGE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Largest relay message this connector reads. Nothing the relay sends comes
+/// close, and a forwarded signal must fit with room to spare.
+const MAX_RELAY_MESSAGE: usize = 700 * 1024;
+const _: () = assert!(crate::relay_server::MAX_SIGNAL_MESSAGE + 64 * 1024 <= MAX_RELAY_MESSAGE);
+/// Browsers served at once, counting those still authenticating.
+const MAX_SESSIONS: usize = 4;
+/// A registration that served this long was a working connection.
+const RELAY_STABLE: Duration = Duration::from_secs(10);
+
+/// Reconnect delay: 1 s doubling to 30 s while connecting or registering keeps
+/// failing, and from 1 s again after a connection that worked. The loss of an
+/// established connection is an error like any other, so without the reset a
+/// long-running connector ends up waiting 30 s after every network change.
+/// A registration that is lost within seconds still backs off: a relay that
+/// keeps dropping it, or a second connector started with a copy of this
+/// identity (each registration replaces the other), must not spin.
+#[derive(Default)]
+struct Backoff(u32);
+impl Backoff {
+    /// `served`: how long the previous attempt stayed registered, if it did.
+    fn next(&mut self, served: Option<Duration>) -> Duration {
+        if served.is_some_and(|served| served >= RELAY_STABLE) {
+            self.0 = 0;
+        }
+        let delay = (1u64 << self.0.min(5)).min(30);
+        self.0 = self.0.saturating_add(1);
+        Duration::from_secs(delay)
+    }
+}
+/// The session of a relay message too large to read in full, when that is
+/// certain: only a forwarded `signal` carries data a browser chose, and only
+/// its own session should pay for it. The payload is skipped, never stored.
+/// Anything else that large is the relay breaking the protocol.
+fn oversized_signal_session(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        r#type: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    }
+    let head: Head = serde_json::from_str(text).ok()?;
+    (head.r#type == "signal" && valid_session_id(&head.session_id)).then_some(head.session_id)
+}
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.contains('\n')
+}
+/// Asks the relay to end a session this connector will not serve, so its
+/// browser fails at once instead of waiting out the join deadline. `busy` adds
+/// the one reason a browser can explain. An older relay closes the connection
+/// on an unknown message, so only one that announced `registered.end` is told;
+/// otherwise the session is dropped here and times out there, as before.
+fn end_session(relay_ends: bool, outgoing: &mpsc::Sender<Value>, id: &str, busy: bool) {
+    if relay_ends {
+        // A full queue only delays the browser until the relay's own deadline.
+        let _ = outgoing.try_send(end_message(id, busy));
+    }
+}
+fn end_message(id: &str, busy: bool) -> Value {
+    let mut end = json!({"type":"end","sessionId":id});
+    if busy {
+        end["reason"] = json!("busy");
+    }
+    end
+}
 
 /// Detects a relay socket that died silently, as after switching networks or
 /// waking from sleep: the old TCP connection is never reset, so a read alone
@@ -814,7 +878,7 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
         endpoint.root_url(),
         dashboard.clone(),
     ));
-    let mut backoff = 1u64;
+    let mut backoff = Backoff::default();
     let mut stop = Box::pin(shutdown_signal());
     loop {
         let mut request = socket_url.as_str().into_client_request()?;
@@ -823,10 +887,12 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
             .headers_mut()
             .insert("Origin", endpoint.origin.parse()?);
         let connected = tokio::select! { _ = &mut stop => break, result = tokio::time::timeout(RELAY_CONNECT_TIMEOUT, connect_async(request)) => result };
+        let mut served = None;
         if let Ok(Ok((socket, _))) = connected {
             if let Some(card) = &dashboard {
                 card.log("Relay connected; authenticating registration.");
             }
+            let mut registered = None;
             let outcome = relay_connection(
                 socket,
                 identity.clone(),
@@ -837,8 +903,10 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
                 &config,
                 dashboard.as_deref(),
                 &mut stop,
+                &mut registered,
             )
             .await;
+            served = registered.map(|at: std::time::Instant| at.elapsed());
             clear_ready(&config.ready_file);
             if let Some(enrollment) = &config.enterprise
                 && matches!(*enrollment.proofs().borrow(), Proof::Revoked)
@@ -850,19 +918,14 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
                      start the connector again to sign in."
                 );
             }
-            match outcome {
-                Ok(true) => break,
-                Ok(false) => {
-                    backoff = 1;
-                }
-                Err(_) => {}
+            if matches!(outcome, Ok(true)) {
+                break;
             }
         }
         if let Some(card) = &dashboard {
             card.log("Relay connection lost. Reconnecting without replaying application input.");
         }
-        tokio::select! { _ = &mut stop => break, _ = tokio::time::sleep(Duration::from_secs(backoff)) => {} }
-        backoff = (backoff * 2).min(30);
+        tokio::select! { _ = &mut stop => break, _ = tokio::time::sleep(backoff.next(served)) => {} }
     }
     clear_ready(&config.ready_file);
     background.abort_all();
@@ -880,6 +943,8 @@ async fn relay_connection<S>(
     config: &ConnectorConfig,
     dashboard: Option<&crate::dashboard::Dashboard>,
     stop: &mut std::pin::Pin<Box<impl std::future::Future<Output = ()>>>,
+    // Set once this connection is registered and ready, whatever ends it later.
+    registered_at: &mut Option<std::time::Instant>,
 ) -> Result<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -964,6 +1029,8 @@ where
         }
         relay_crypto::write_private(path, &serde_json::to_vec(&ready)?)?;
     }
+    *registered_at = Some(std::time::Instant::now());
+    let relay_ends = registered["end"] == true;
     if let Some(card) = dashboard {
         card.log(
             "Relay registration authenticated; Core ready. Scan the pairing QR in your browser.",
@@ -1031,13 +1098,23 @@ where
                 if let Message::Ping(bytes) = message { tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Pong(bytes))).await??; continue; }
                 if matches!(message, Message::Pong(_)) { continue; }
                 if matches!(message, Message::Close(_)) { break; }
-                ensure!(message.len() <= 700 * 1024, "relay message too large");
+                if message.len() > MAX_RELAY_MESSAGE {
+                    // A browser that has only joined can have this forwarded by a relay
+                    // with a looser bound. It ends that browser's session; every other
+                    // session on this connection is somebody else's and stays up.
+                    let id = message.to_text().ok().and_then(oversized_signal_session).context("relay message too large")?;
+                    sessions.remove(&id);
+                    end_session(relay_ends, &share_output, &id, false);
+                    continue;
+                }
                 let value: Value = serde_json::from_str(message.to_text()?)?;
                 let id = value["sessionId"].as_str().unwrap_or("").to_owned();
                 match value["type"].as_str() {
                     Some("session") => {
-                        ensure!(!id.is_empty() && id.len() <= 128 && !id.contains('\n') && value["machineId"] == endpoint.machine && !sessions.contains_key(&id), "invalid relay session");
-                        if sessions.len() >= 4 { continue; }
+                        ensure!(valid_session_id(&id) && value["machineId"] == endpoint.machine && !sessions.contains_key(&id), "invalid relay session");
+                        // Refuse out loud: silently ignoring it left that browser waiting
+                        // for its whole join deadline with nothing to show.
+                        if sessions.len() >= MAX_SESSIONS { end_session(relay_ends, &share_output, &id, true); continue; }
                         // Enterprise: verify the relay's grant before the session exists at all.
                         let clock = match &endpoint.enterprise {
                             None => None,
@@ -1048,6 +1125,7 @@ where
                                 }
                                 Err(error) => {
                                     enrollment.audit.log("access-denied", json!({"machineId":endpoint.machine,"session":fingerprint(&id),"reason":error.to_string()}));
+                                    end_session(relay_ends, &share_output, &id, false);
                                     continue;
                                 }
                             },
@@ -1056,7 +1134,8 @@ where
                         let endpoint = endpoint.clone(); workers.spawn(async move { session(endpoint, id.clone(), rx, clock).await; id });
                     },
                     Some("signal" | "ice") => {
-                        if let Some((tx, _)) = sessions.get(&id) && tx.try_send(value).is_err() { sessions.remove(&id); }
+                        // A flooded or finished worker ends that session only.
+                        if let Some((tx, _)) = sessions.get(&id) && tx.try_send(value).is_err() { sessions.remove(&id); end_session(relay_ends, &share_output, &id, false); }
                     },
                     // A renewal extends only the session, user and browser it was issued for.
                     Some("grant") => {
@@ -1069,7 +1148,7 @@ where
                             (Some(_), None) => true,
                             _ => false,
                         };
-                        if !renewed { sessions.remove(&id); }
+                        if !renewed { sessions.remove(&id); end_session(relay_ends, &share_output, &id, false); }
                     },
                     Some("ended") => { sessions.remove(&id); },
                     // A public reader of a shared pane link. Bounded here as well as by the relay.
@@ -1140,6 +1219,89 @@ mod tests {
         assert!(!liveness.lost(start + RELAY_IDLE_TIMEOUT + Duration::from_secs(1)));
         // Three missed ping intervals fit inside the idle bound.
         assert!(RELAY_PING_INTERVAL * 3 <= RELAY_IDLE_TIMEOUT);
+    }
+    #[test]
+    fn backoff_restarts_after_a_working_connection_and_grows_while_failing() {
+        use super::{Backoff, RELAY_STABLE};
+        use std::time::Duration;
+        let mut backoff = Backoff::default();
+        let secs = |backoff: &mut Backoff, served| backoff.next(served).as_secs();
+        // The relay cannot be reached, or refuses the registration.
+        let failing: Vec<u64> = (0..8).map(|_| secs(&mut backoff, None)).collect();
+        assert_eq!(failing, [1, 2, 4, 8, 16, 30, 30, 30]);
+        // A connection that registered and served, then broke with an error
+        // (the usual loss): reconnect promptly, not after the old maximum.
+        assert_eq!(secs(&mut backoff, Some(Duration::from_secs(3600))), 1);
+        assert_eq!(secs(&mut backoff, None), 2);
+        assert_eq!(secs(&mut backoff, Some(RELAY_STABLE)), 1);
+        // Registered but dropped within seconds, again and again: keep backing off.
+        let flapping: Vec<u64> = (0..6)
+            .map(|_| secs(&mut backoff, Some(Duration::from_secs(1))))
+            .collect();
+        assert_eq!(flapping, [2, 4, 8, 16, 30, 30]);
+        assert_eq!(secs(&mut backoff, Some(RELAY_STABLE * 2)), 1);
+    }
+    #[test]
+    fn oversized_signal_ends_its_session_and_other_oversized_messages_stay_fatal() {
+        use super::{MAX_RELAY_MESSAGE, end_message, oversized_signal_session};
+        use serde_json::json;
+        let big = "x\"".repeat(MAX_RELAY_MESSAGE);
+        let sid = "s".repeat(43);
+        // Wherever the fields are, and without keeping the payload.
+        for message in [
+            json!({"type":"signal","sessionId":sid,"payload":big}).to_string(),
+            format!(
+                r#"{{"payload":{},"sessionId":"{sid}","type":"signal"}}"#,
+                json!(big)
+            ),
+        ] {
+            assert!(message.len() > MAX_RELAY_MESSAGE);
+            assert_eq!(oversized_signal_session(&message), Some(sid.clone()));
+        }
+        // Not a signal, no usable session, ambiguous or not JSON: the relay
+        // itself is misbehaving, which remains a connection-level failure.
+        for message in [
+            json!({"type":"session","sessionId":sid,"machineId":big}).to_string(),
+            json!({"type":"share","requestId":big}).to_string(),
+            json!({"type":"signal","payload":big}).to_string(),
+            json!({"type":"signal","sessionId":"","payload":big}).to_string(),
+            json!({"type":"signal","sessionId":"a\nb","payload":big}).to_string(),
+            json!({"type":"signal","sessionId":"s".repeat(129),"payload":big}).to_string(),
+            json!({"type":"signal","sessionId":7,"payload":big}).to_string(),
+            format!(
+                r#"{{"type":"signal","sessionId":"{sid}","sessionId":"other","payload":"{big}"#
+            ),
+            format!(r#"{{"type":"signal","sessionId":"{sid}","sessionId":"other"}}"#),
+            format!(
+                r#"{{"type":"signal","sessionId":"{sid}","payload":"{}"#,
+                "x".repeat(64)
+            ),
+            big.clone(),
+        ] {
+            assert_eq!(oversized_signal_session(&message), None);
+        }
+        // What the relay is asked: the wire form it parses (see its tests).
+        assert_eq!(
+            end_message(&sid, true),
+            json!({"type":"end","sessionId":sid,"reason":"busy"})
+        );
+        assert_eq!(
+            end_message(&sid, false),
+            json!({"type":"end","sessionId":sid})
+        );
+    }
+    #[tokio::test]
+    async fn refusals_reach_only_a_relay_that_understands_them() {
+        use super::end_session;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        // An older relay would close the whole connection on an unknown message.
+        end_session(false, &tx, "s", true);
+        assert!(rx.try_recv().is_err());
+        end_session(true, &tx, "s", true);
+        // Never blocks the connection loop on its own queue.
+        end_session(true, &tx, "t", false);
+        assert_eq!(rx.try_recv().unwrap()["reason"], "busy");
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn channel_completion_scopes_errors_to_non_control_channels() {

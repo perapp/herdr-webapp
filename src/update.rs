@@ -319,6 +319,71 @@ fn tar(archive: &Path, flag: &str, name: Option<&str>, max: usize) -> Result<Vec
     }
     output(c, max)
 }
+/// When the process began, in a unit that is only ever compared for equality:
+/// together with the PID it names one process, not whichever later reuses the PID.
+/// Unchanged by exec, so the helper is still the owner the server recorded.
+#[cfg(target_os = "linux")]
+fn process_start(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may itself contain spaces and parentheses; it ends at the
+    // last ')'. starttime is field 22, the 20th after it.
+    stat.rsplit_once(')')?
+        .1
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+#[cfg(target_os = "macos")]
+fn process_start(pid: i32) -> Option<u64> {
+    // SAFETY: proc_bsdinfo is plain data for which all-zero is valid, and the
+    // kernel writes at most the size passed for this exclusively borrowed value.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then(|| {
+        info.pbi_start_tvsec
+            .wrapping_mul(1_000_000)
+            .wrapping_add(info.pbi_start_tvusec)
+    })
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_start(_pid: i32) -> Option<u64> {
+    None
+}
+/// `<pid> <start>`: who holds an update lock. `-` is an unknown start time.
+fn owner_record() -> Vec<u8> {
+    let pid = std::process::id();
+    match process_start(pid as i32) {
+        Some(start) => format!("{pid} {start}\n"),
+        None => format!("{pid} -\n"),
+    }
+    .into_bytes()
+}
+fn parse_owner(bytes: &[u8]) -> Option<(i32, Option<u64>)> {
+    let mut fields = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
+    let pid = fields.next()?.parse::<i32>().ok().filter(|pid| *pid > 0)?;
+    let start = match fields.next()? {
+        "-" => None,
+        start => Some(start.parse().ok()?),
+    };
+    fields.next().is_none().then_some((pid, start))
+}
+/// Only a proof counts. The PID does not exist (as `register_pid` reasons), or
+/// it does but verifiably began at another time: a later process reusing the
+/// number. Anything unreadable, unknown or merely unlikely is "may still run".
+fn owner_gone(pid: i32, start: Option<u64>) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    matches!((start, process_start(pid)), (Some(recorded), Some(now)) if recorded != now)
+}
+/// The sibling `.update-lock` directory shared with the release installer, which
+/// knows only atomic mkdir. This program additionally records its owner inside,
+/// so that a lock orphaned by a kill, power loss or interrupted install does not
+/// block every later start. A lock without a valid record (the installer's, or
+/// one made by an older release) is never reclaimed.
 struct Lock {
     path: PathBuf,
     held: bool,
@@ -326,13 +391,64 @@ struct Lock {
 impl Lock {
     fn acquire(root: &Path) -> Result<Self> {
         let path = sidecar(root, ".update-lock");
-        fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_|anyhow::anyhow!("Update lock exists. If an update crashed, stop this web server and verify no installer/helper is running before manually removing the sibling .update-lock directory."))?;
+        let create = || fs::DirBuilder::new().mode(0o700).create(&path);
+        if create().is_err() {
+            Self::reclaim(&path)
+                .and_then(|()| Ok(create()?))
+                .map_err(|_| anyhow::anyhow!("Update lock exists. If an update crashed, stop this web server and verify no installer/helper is running before manually removing the sibling .update-lock directory."))?;
+        }
+        let lock = Self { path, held: true };
+        // On failure the drop removes the still ownerless directory again.
+        write_private(&lock.path.join("owner"), &owner_record(), 0o600)?;
+        Ok(lock)
+    }
+    /// Remove a lock whose recorded owner is provably gone. Reclaimers exclude
+    /// each other through a kernel lock on the parent directory, which unlike
+    /// the lock directory itself cannot outlive its holder: otherwise a second
+    /// one could delete the lock the first had just reclaimed and taken.
+    fn reclaim(path: &Path) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let parent = fs::File::open(path.parent().unwrap())?;
+        ensure!(
+            unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX) } == 0,
+            "Update lock cannot be inspected"
+        );
+        private(path, true)?;
+        let owner = path.join("owner");
+        let (pid, start) = parse_owner(&read_private(&owner, 64)?)
+            .ok_or_else(|| anyhow::anyhow!("Update lock has no valid owner"))?;
+        ensure!(owner_gone(pid, start), "Update lock owner may be running");
+        // Anything this program did not put there keeps the lock, record included.
+        ensure!(
+            fs::read_dir(path)?.count() == 1,
+            "Unknown update lock content"
+        );
+        fs::remove_file(owner)?;
+        fs::remove_dir(path)?;
+        Ok(())
+    }
+    /// The helper takes over the lock its own process acquired as the server,
+    /// before exec. A lock without a record was made by an older release's server.
+    fn adopt(root: &Path) -> Result<Self> {
+        let path = sidecar(root, ".update-lock");
+        private(&path, true)?;
+        let owner = path.join("owner");
+        if fs::symlink_metadata(&owner).is_ok() {
+            ensure!(
+                parse_owner(&read_private(&owner, 64)?)
+                    .is_some_and(|(pid, _)| pid == std::process::id() as i32),
+                "Update lock belongs to another process"
+            );
+            fs::remove_file(&owner)?;
+        }
+        write_private(&owner, &owner_record(), 0o600)?;
         Ok(Self { path, held: true })
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
         if self.held {
+            let _ = fs::remove_file(self.path.join("owner"));
             let _ = fs::remove_dir(&self.path);
         }
     }
@@ -659,6 +775,15 @@ pub fn helper(path: &Path) -> Result<()> {
             && fs::canonicalize(std::env::current_exe()?)? == p.stage.join("herdr-webapp"),
         "Invalid helper candidate"
     );
+    activate(&p, path)
+}
+/// The candidate is the staged executable of its own plan; put it in place.
+fn activate(p: &Plan, path: &Path) -> Result<()> {
+    // From here every failure before the swap releases the lock: the previous
+    // installation is untouched and must be able to start again without anyone
+    // removing a directory by hand. An earlier failure leaves a lock naming this
+    // process, which the next start reclaims once the process is gone.
+    let lock = Lock::adopt(&p.root)?;
     private(&p.stage, true)?;
     private(&p.root, true)?;
     safe_parent(p.root.parent().unwrap())?;
@@ -679,7 +804,6 @@ pub fn helper(path: &Path) -> Result<()> {
                 )),
         "Invalid staging path"
     );
-    private(&sidecar(&p.root, ".update-lock"), true)?;
     // The first exec already destroyed old runtime tasks and closed CLOEXEC
     // listener/core/auth descriptors, without changing the controlling terminal.
     p.identity.validate()?;
@@ -691,7 +815,8 @@ pub fn helper(path: &Path) -> Result<()> {
     fs::remove_file(path)?;
     swap_directories(&p.root, &p.stage, &backup)?;
     let _pid = register_pid(&p.root)?;
-    fs::remove_dir(sidecar(&p.root, ".update-lock"))?;
+    // The new server acquires its own lock at startup.
+    drop(lock);
     let error = Command::new(p.root.join("herdr-webapp"))
         .args(&p.args)
         .exec();
@@ -1191,8 +1316,151 @@ mod tests {
         let d = private_tmp();
         let root = d.path().join("app");
         let l = Lock::acquire(&root).unwrap();
+        // This live process is recorded as the owner: never reclaimed.
+        assert_eq!(
+            parse_owner(&read_private(&l.path.join("owner"), 64).unwrap())
+                .unwrap()
+                .0,
+            std::process::id() as i32
+        );
         assert!(Lock::acquire(&root).is_err());
         drop(l);
+        assert!(!sidecar(&root, ".update-lock").exists());
         assert!(Lock::acquire(&root).is_ok());
+    }
+    #[test]
+    fn owner_records_fail_closed() {
+        assert_eq!(parse_owner(b"12 34\n"), Some((12, Some(34))));
+        assert_eq!(parse_owner(b"12 -\n"), Some((12, None)));
+        assert_eq!(
+            parse_owner(&owner_record()).unwrap().0,
+            std::process::id() as i32
+        );
+        for bad in ["", "12", "0 1", "-4 1", "12 x", "12 34 56", "x 1"] {
+            assert_eq!(parse_owner(bad.as_bytes()), None, "{bad}");
+        }
+    }
+    #[test]
+    fn stale_lock_is_reclaimed_only_when_its_owner_is_provably_gone() {
+        let d = private_tmp();
+        let root = d.path().join("app");
+        let path = sidecar(&root, ".update-lock");
+        let stale = |owner: Option<String>| {
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            if let Some(owner) = owner {
+                write_private(&path.join("owner"), owner.as_bytes(), 0o600).unwrap();
+            }
+        };
+        let refused = || {
+            let message = Lock::acquire(&root).err().unwrap().to_string();
+            assert!(message.starts_with("Update lock exists"), "{message}");
+            assert!(path.is_dir());
+            let _ = fs::remove_file(path.join("owner"));
+            fs::remove_dir(&path).unwrap();
+        };
+        // No such process (SIGKILL, power loss, Ctrl+C): beyond any system's PID
+        // range. Tests here start no children: until its exec, a child holds
+        // copies of every descriptor, including other tests' file locks.
+        let dead = i32::MAX;
+        stale(Some(format!("{dead} 1\n")));
+        drop(Lock::acquire(&root).unwrap());
+        assert!(!path.exists());
+        // The installer's lock, an older release's, or a damaged record: unknown.
+        stale(None);
+        refused();
+        stale(Some("not a pid\n".into()));
+        refused();
+        // Unrecognized content is never deleted, whoever the owner was.
+        stale(Some(format!("{dead} 1\n")));
+        fs::write(path.join("other"), b"").unwrap();
+        assert!(Lock::acquire(&root).is_err());
+        assert!(path.join("owner").exists());
+        fs::remove_file(path.join("other")).unwrap();
+        drop(Lock::acquire(&root).unwrap());
+        // A live owner (here whoever runs the tests) keeps its lock, with or
+        // without a known start time.
+        let live = unsafe { libc::getppid() };
+        let start = process_start(live);
+        for record in [
+            Some(format!("{live} -\n")),
+            start.map(|start| format!("{live} {start}\n")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            stale(Some(record));
+            refused();
+        }
+        // The same PID that began at another time is a different, later process.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(start, process_start(live));
+            stale(Some(format!("{live} {}\n", start.unwrap().wrapping_add(1))));
+            drop(Lock::acquire(&root).unwrap());
+            assert!(!path.exists());
+        }
+    }
+    #[test]
+    fn helper_adopts_its_own_lock_and_releases_it_on_failure() {
+        let d = private_tmp();
+        let root = d.path().join("app");
+        let path = sidecar(&root, ".update-lock");
+        // Handed over across exec: same PID, so the record already names the helper.
+        let mut server = Lock::acquire(&root).unwrap();
+        server.held = false;
+        drop(server);
+        assert!(Lock::acquire(&root).is_err());
+        let helper = Lock::adopt(&root).unwrap();
+        assert!(Lock::acquire(&root).is_err());
+        // An early return in the helper drops it: the old installation can start.
+        drop(helper);
+        assert!(!path.exists());
+        // A lock made by an older release's server has no record yet.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let helper = Lock::adopt(&root).unwrap();
+        assert!(path.join("owner").exists());
+        drop(helper);
+        assert!(!path.exists());
+        // Never somebody else's.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        write_private(&path.join("owner"), b"1 1\n", 0o600).unwrap();
+        assert!(Lock::adopt(&root).is_err());
+        assert!(path.join("owner").exists());
+        assert!(Lock::adopt(&d.path().join("absent")).is_err());
+    }
+    #[test]
+    fn failed_helper_releases_the_lock_and_keeps_the_installation() {
+        let d = private_tmp();
+        let root = d.path().join("app");
+        let stage = sidecar(&root, ".stage-test");
+        for dir in [&root, &stage] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        write_private(&root.join("herdr-webapp"), b"old", 0o700).unwrap();
+        let mut server = Lock::acquire(&root).unwrap();
+        server.held = false;
+        let path = stage.join("update-plan.json");
+        let plan = Plan {
+            root: root.clone(),
+            stage: stage.clone(),
+            version: "0.0.0".into(),
+            args: vec![],
+            identity: RestartIdentity::capture(),
+        };
+        write_private(&path, &serde_json::to_vec(&plan).unwrap(), 0o600).unwrap();
+        // Not the staged executable of this plan: refused before the lock is
+        // adopted. It stays with this process and is reclaimable once it exits.
+        assert!(helper(&path).is_err());
+        assert!(server.path.join("owner").exists());
+        // A leftover backup stops activation before the swap.
+        let backup = sidecar(&root, ".old");
+        fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
+        let message = activate(&plan, &path).unwrap_err().to_string();
+        assert!(message.starts_with("Backup exists"), "{message}");
+        assert!(!server.path.exists());
+        assert!(path.exists() && backup.is_dir());
+        assert_eq!(fs::read(root.join("herdr-webapp")).unwrap(), b"old");
+        // What the old server does first when it is started again.
+        drop(Lock::acquire(&root).unwrap());
     }
 }

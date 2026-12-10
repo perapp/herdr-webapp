@@ -101,25 +101,25 @@ impl Core {
         })
     }
     /// A single persistent, serialized RPC connection. Never retry mutations after an ambiguous failure.
+    ///
+    /// Cancellation-safe: the connection leaves the slot for the duration of the
+    /// call and returns only after a complete reply. A caller dropped mid-request
+    /// (relay timeout, closed browser) or any failure therefore closes it, so the
+    /// next caller can never read the tail of somebody else's reply.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let mut slot = self.rpc.lock().await;
-        if slot.is_none() {
-            *slot = Some(Plain::connect(&self.path, false).await?);
-        }
-        let r = tokio::time::timeout(
-            Duration::from_secs(30),
-            slot.as_mut().unwrap().call(method, params),
-        )
-        .await;
-        match r {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(e)) => {
-                *slot = None;
-                Err(e)
+        let mut connection = match slot.take() {
+            Some(connection) => connection,
+            None => Plain::connect(&self.path, false).await?,
+        };
+        match tokio::time::timeout(Duration::from_secs(30), connection.call(method, params)).await {
+            Ok(Ok(value)) => {
+                *slot = Some(connection);
+                Ok(value)
             }
+            Ok(Err(e)) => Err(e),
             Err(_) => {
-                *slot = None;
-                bail!("core request timed out; outcome may be unknown, refresh before retrying");
+                bail!("core request timed out; outcome may be unknown, refresh before retrying")
             }
         }
     }
@@ -654,6 +654,71 @@ mod tests {
             Observation::Snapshot(_)
         ));
         assert!(events.try_recv().is_err());
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn cancelled_call_discards_its_connection_and_does_not_poison_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let hello = async |io: &mut BufReader<UnixStream>| {
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["method"], "hello");
+                io.get_mut()
+                    .write_all(
+                        format!("{}\n", json!({"id":req["id"],"result":{"generation":1}}))
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            };
+            let (io, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(io);
+            hello(&mut io).await;
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "slow");
+            // Half a reply: the caller is cancelled inside its line read.
+            io.get_mut()
+                .write_all(format!("{{\"id\":{},\"result\":{{\"stale\":", req["id"]).as_bytes())
+                .await
+                .unwrap();
+            arrived_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            // The tail would be parsed by the next caller on a reused connection.
+            let _ = io.get_mut().write_all(b"true}}\n").await;
+            let mut rest = String::new();
+            assert_eq!(io.read_line(&mut rest).await.unwrap_or(0), 0);
+            let (io, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(io);
+            hello(&mut io).await;
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "next");
+            io.get_mut()
+                .write_all(format!("{}\n", json!({"id":req["id"],"result":{"ok":true}})).as_bytes())
+                .await
+                .unwrap();
+        });
+        let core = Core::new(path);
+        let slow = core.clone();
+        let call = tokio::spawn(async move { slow.call("slow", json!({})).await });
+        arrived_rx.await.unwrap();
+        // Wait for the partial line to be consumed, then drop the caller.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(core.rpc.lock().await.is_none());
+        release_tx.send(()).unwrap();
+        assert_eq!(core.call("next", json!({})).await.unwrap()["ok"], true);
+        assert!(core.rpc.lock().await.is_some());
         server.await.unwrap();
     }
     #[tokio::test]

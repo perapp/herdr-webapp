@@ -356,7 +356,7 @@ fn sanitize(headers: &mut HeaderMap, websocket: bool) {
         "x-forwarded-for",
         "x-forwarded-host",
         "x-forwarded-proto",
-        "x-herdr-peer-ip",
+        crate::relay_server::PEER_IP,
     ] {
         headers.remove(name);
     }
@@ -406,6 +406,17 @@ async fn proxy(State(state): State<ProxyState>, mut request: Request) -> Respons
     }
     let downstream = websocket.then(|| hyper::upgrade::on(&mut request));
     sanitize(request.headers_mut(), websocket);
+    // The channel behind the private socket sees only this process. Tell it the
+    // client this relay resolved, so its per-address limits stay per client.
+    if let Some(axum::extract::ConnectInfo(client)) = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        && let Ok(value) = client.ip().to_string().parse()
+    {
+        request
+            .headers_mut()
+            .insert(crate::relay_server::PEER_IP, value);
+    }
     if let Ok(origin) = service.config.public_origin.parse::<axum::http::Uri>()
         && let Some(authority) = origin.authority().and_then(|a| a.as_str().parse().ok())
     {
@@ -534,9 +545,17 @@ mod proxy_tests {
                     {
                         return StatusCode::FORBIDDEN.into_response();
                     }
+                    // The client this relay resolved, never one the public named.
+                    let client = headers
+                        .get(crate::relay_server::PEER_IP)
+                        .and_then(|h| h.to_str().ok())
+                        .unwrap_or("unnamed")
+                        .to_owned();
                     ws.on_upgrade(|mut socket| async move {
                         let _ = socket
-                            .send(axum::extract::ws::Message::Text("challenge".into()))
+                            .send(axum::extract::ws::Message::Text(
+                                format!("challenge {client}").into(),
+                            ))
                             .await;
                         while let Some(Ok(message)) = socket.recv().await {
                             if matches!(message, axum::extract::ws::Message::Close(_)) {
@@ -581,7 +600,12 @@ mod proxy_tests {
         let addr = public.local_addr().unwrap();
         let app = router(Some(service));
         let public_task = tokio::spawn(async move {
-            axum::serve(public, app).await.unwrap();
+            axum::serve(
+                public,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         for origin in ["https://evil.example", "https://relay.example"] {
             let mut request = format!("ws://{addr}/main/relay/socket")
@@ -590,6 +614,9 @@ mod proxy_tests {
             request
                 .headers_mut()
                 .insert(header::ORIGIN, origin.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(crate::relay_server::PEER_IP, "203.0.113.9".parse().unwrap());
             let result = tokio_tungstenite::connect_async(request).await;
             if origin.contains("evil") {
                 assert!(
@@ -599,7 +626,7 @@ mod proxy_tests {
                 let (mut socket, _) = result.unwrap();
                 assert_eq!(
                     socket.next().await.unwrap().unwrap().into_text().unwrap(),
-                    "challenge"
+                    "challenge 127.0.0.1"
                 );
                 let bytes = vec![42; 256 * 1024];
                 socket

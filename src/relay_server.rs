@@ -35,6 +35,18 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+/// One forwarded `signal` message as it goes on the wire, escaping included. A
+/// full SDP is a few tens of KiB. A joined browser may send these before it has
+/// authenticated, so the bound must stay below what a connector accepts (it
+/// asserts this) and what one connection's queue holds.
+pub(crate) const MAX_SIGNAL_MESSAGE: usize = 512 * 1024;
+/// Bytes queued towards one connection. With the global budget alone, a single
+/// peer that stops reading could pin all of it and fail every other send.
+const PEER_QUEUE_BYTES: usize = 1024 * 1024;
+/// Joins waiting for their computer's authorization: per computer, and the
+/// share of them that one client address may hold.
+const PENDING_PER_COMPUTER: usize = 4;
+const PENDING_PER_ADDRESS: usize = 2;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Needs to cover Core's history capture and restoration (up to ~25 seconds).
@@ -59,6 +71,8 @@ pub struct RelayConfig {
     pub max_sessions: usize,
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
+    /// Reverse proxies whose X-Forwarded-For names the real client.
+    pub trusted_proxies: Vec<IpAddr>,
     /// Enabled enterprise mode: every registration and join needs Okta authorization.
     pub enterprise: Option<Arc<crate::enterprise_relay::Enterprise>>,
 }
@@ -80,6 +94,7 @@ impl Default for RelayConfig {
             max_sessions: 128,
             max_connections: 256,
             max_connections_per_ip: 32,
+            trusted_proxies: vec![],
             enterprise: None,
         }
     }
@@ -184,15 +199,27 @@ impl RelayConfig {
 }
 
 // Bound bytes as well as message count: 32 large SDP messages per connection
-// must not multiply into unbounded gigabytes across the public service.
+// must not multiply into unbounded gigabytes across the public service. Each
+// message holds its bytes in its own connection's budget and in the global one
+// until it has been written to the socket.
 struct Outbound {
     message: Message,
-    _budget: OwnedSemaphorePermit,
+    _budget: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 type Tx = mpsc::Sender<Outbound>;
 struct Peer {
     tx: Tx,
     ip: IpAddr,
+    queue_budget: Arc<Semaphore>,
+}
+impl Peer {
+    fn new(tx: Tx, ip: IpAddr) -> Self {
+        Self {
+            tx,
+            ip,
+            queue_budget: Arc::new(Semaphore::new(PEER_QUEUE_BYTES)),
+        }
+    }
 }
 struct Room {
     owner: u64,
@@ -218,6 +245,8 @@ struct Binding {
 struct Session {
     machine: String,
     browser: u64,
+    /// The browser's client address, for its share of pending joins.
+    address: IpAddr,
     connector: u64,
     authorized: bool,
     expires: Instant,
@@ -282,6 +311,50 @@ impl Bucket {
     }
 }
 
+/// Set by the main relay's proxy on its private socket: the client address it
+/// resolved. It strips the header from whatever the public sent first.
+pub(crate) const PEER_IP: &str = "x-herdr-peer-ip";
+/// Whose word names the client that every per-address limit is keyed on.
+/// Behind a reverse proxy the socket peer is the proxy for everyone, which
+/// would turn each per-address limit into one shared by the whole service.
+#[derive(Clone)]
+enum Clients {
+    /// The public listener: the socket peer, unless that is a proxy the
+    /// operator named, whose X-Forwarded-For then counts.
+    Public(Arc<[IpAddr]>),
+    /// The private socket only this UID can reach: the main relay's proxy
+    /// names the client. An older main relay names none; all share one bucket.
+    Private,
+}
+impl Clients {
+    /// An IPv6 client is its /64: it has all of those addresses to choose from.
+    fn address(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        crate::auth::address_bucket(match self {
+            Self::Public(trusted) => crate::forwarded::client_addr(peer, headers, trusted),
+            Self::Private => headers
+                .get(PEER_IP)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(peer),
+        })
+    }
+}
+/// Replaces the socket peer with the client address for every handler, so no
+/// limit can forget to ask.
+async fn client_address(
+    State(clients): State<Clients>,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
+        let client = clients.address(peer.ip(), request.headers());
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client, 0)));
+    }
+    next.run(request).await
+}
+
 /// Routes are independent of local/LAN Auth and Core. Merge the release catalog
 /// before serving; the provided `run` does this and supplies real peer addresses.
 #[cfg(test)]
@@ -331,6 +404,11 @@ pub async fn run(config: RelayConfig, catalog: Option<Router>) -> Result<()> {
         .map(crate::relay_main::MainService::start)
         .transpose()?;
     let base_path = config.base_path.clone();
+    let clients = if unix_socket.is_some() {
+        Clients::Private
+    } else {
+        Clients::Public(config.trusted_proxies.clone().into())
+    };
     let state = Arc::new(Relay {
         config,
         registry: Mutex::new(Registry::default()),
@@ -355,7 +433,8 @@ pub async fn run(config: RelayConfig, catalog: Option<Router>) -> Result<()> {
         Router::new().nest("/main/", app)
     } else {
         app.merge(crate::relay_main::router(main.clone()))
-    };
+    }
+    .layer(middleware::from_fn_with_state(clients, client_address));
     let shutdown = async move {
         #[cfg(unix)]
         {
@@ -379,8 +458,8 @@ pub async fn run(config: RelayConfig, catalog: Option<Router>) -> Result<()> {
         );
         let listener = tokio::net::UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        // The private endpoint has a shared admission bucket. Never trust public
-        // forwarding headers as client identity. Only this UID can reach it.
+        // Only this UID can reach the private endpoint. Public forwarding headers
+        // are never client identity here; see `Clients::Private`.
         let app = app.layer(axum::Extension(ConnectInfo(SocketAddr::from((
             [127, 0, 0, 1],
             0,
@@ -617,7 +696,7 @@ async fn upgrade(
         }
         r.next_id += 1;
         let id = r.next_id;
-        r.peers.insert(id, Peer { tx, ip: addr.ip() });
+        r.peers.insert(id, Peer::new(tx, addr.ip()));
         id
     };
     // Upgrade failure must release the reserved peer even when on_upgrade is never called.
@@ -666,6 +745,13 @@ enum Incoming {
         #[serde(rename = "sessionId")]
         session_id: String,
     },
+    /// The connector will not serve this session (see `registered.end`).
+    End {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// The connector answers `share` requests (see `registered.shares`).
     Shares {},
     /// Its answer: 200 with the page, 304 unchanged, 404 no such link.
@@ -683,21 +769,63 @@ fn random_id() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 fn send(r: &Registry, id: u64, value: Value) -> bool {
-    let text = value.to_string();
-    let Ok(budget) = r
-        .queue_budget
-        .clone()
-        .try_acquire_many_owned(text.len() as u32)
-    else {
+    send_text(r, id, value.to_string())
+}
+fn send_text(r: &Registry, id: u64, text: String) -> bool {
+    let Some(peer) = r.peers.get(&id) else {
         return false;
     };
-    r.peers.get(&id).is_some_and(|p| {
-        p.tx.try_send(Outbound {
+    let bytes = text.len() as u32;
+    // The connection's own budget first: a peer that is not reading fails only
+    // sends to itself, and never reaches into the shared budget for more.
+    let Ok(own) = peer.queue_budget.clone().try_acquire_many_owned(bytes) else {
+        return false;
+    };
+    let Ok(shared) = r.queue_budget.clone().try_acquire_many_owned(bytes) else {
+        return false;
+    };
+    peer.tx
+        .try_send(Outbound {
             message: Message::Text(text.into()),
-            _budget: budget,
+            _budget: (own, shared),
         })
         .is_ok()
-    })
+}
+/// Admits one more unauthenticated join for `machine` from `address`, naming
+/// the pending session it replaces, if any. Pending slots are scarce and cost
+/// a stranger nothing, so no address may sit on all of them: an address at its
+/// share replaces its own oldest join, and when the computer's slots are full
+/// the oldest join of the greediest address makes room for an address that
+/// holds fewer. Authorized sessions are never touched.
+fn pending_slot(r: &Registry, machine: &str, address: IpAddr) -> Result<Option<String>> {
+    let mut pending: Vec<(&String, &Session)> = r
+        .sessions
+        .iter()
+        .filter(|(_, v)| v.machine == machine && !v.authorized)
+        .collect();
+    // Oldest first: every join gets the same deadline.
+    pending.sort_by_key(|(_, v)| v.expires);
+    let held = |ip: IpAddr| pending.iter().filter(|(_, v)| v.address == ip).count();
+    let oldest = |wanted: &dyn Fn(IpAddr) -> bool| {
+        pending
+            .iter()
+            .find(|(_, v)| wanted(v.address))
+            .map(|(sid, _)| (*sid).clone())
+    };
+    let own = held(address);
+    if own >= PENDING_PER_ADDRESS {
+        return Ok(oldest(&|ip| ip == address));
+    }
+    if pending.len() < PENDING_PER_COMPUTER {
+        return Ok(None);
+    }
+    let most = pending
+        .iter()
+        .map(|(_, v)| held(v.address))
+        .max()
+        .unwrap_or(0);
+    ensure!(own < most, "invalid message");
+    Ok(oldest(&|ip| held(ip) == most))
 }
 fn ended(r: &mut Registry, session_id: &str) {
     if let Some(s) = r.sessions.remove(session_id) {
@@ -906,12 +1034,34 @@ fn handle_authorized(
             );
             crate::relay_crypto::verify(&public_key, transcript.as_bytes(), &signature)?;
             let mut r = s.registry.lock().unwrap();
+            let replaced = r.rooms.get(&machine_id).map(|room| room.owner);
             ensure!(
-                r.rooms.len() < s.config.max_rooms && !r.rooms.contains_key(&machine_id),
+                replaced.is_some() || r.rooms.len() < s.config.max_rooms,
                 "invalid message"
             );
+            // The signature over this connection's fresh nonce proves possession
+            // of the computer's key, so this is that computer reconnecting. Its
+            // earlier socket is usually a dead one the relay has not timed out
+            // yet (network change, sleep): refusing would keep the computer
+            // offline until then. End what the old registration was serving and
+            // drop its queue, which closes that socket.
+            if let Some(old) = replaced {
+                r.rooms.remove(&machine_id);
+                r.pending.retain(|_, pending| pending.connector != old);
+                let sessions: Vec<_> = r
+                    .sessions
+                    .iter()
+                    .filter(|(_, v)| v.connector == old)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for sid in sessions {
+                    ended(&mut r, &sid);
+                }
+                r.peers.remove(&old);
+            }
+            // `end`: this relay understands a connector that refuses a session.
             let mut registered =
-                json!({"type":"registered","machineId":machine_id,"protocolVersion":1});
+                json!({"type":"registered","machineId":machine_id,"protocolVersion":1,"end":true});
             // Enterprise access is always a signed-in owner: no public links there.
             if enterprise.is_none() {
                 registered["shares"] = json!(true);
@@ -971,14 +1121,12 @@ fn handle_authorized(
                 .get(&machine_id)
                 .map(|room| room.owner)
                 .ok_or_else(|| anyhow::anyhow!("invalid message"))?;
-            ensure!(
-                r.sessions
-                    .values()
-                    .filter(|v| v.machine == machine_id && !v.authorized)
-                    .count()
-                    < 4,
-                "invalid message"
-            );
+            let address = r
+                .peers
+                .get(&id)
+                .map(|peer| peer.ip)
+                .ok_or_else(|| anyhow::anyhow!("invalid message"))?;
+            let displaced = pending_slot(&r, &machine_id, address)?;
             let sid = random_id();
             let reference = crate::enterprise_grant::fingerprint(&sid);
             // Enterprise: signaling, TURN and the connector are reached only by the
@@ -1024,11 +1172,16 @@ fn handle_authorized(
                     })
                 }
             };
+            // Only once this join is certain to be admitted.
+            if let Some(displaced) = displaced {
+                ended(&mut r, &displaced);
+            }
             r.sessions.insert(
                 sid.clone(),
                 Session {
                     machine: machine_id.clone(),
                     browser: id,
+                    address,
                     connector,
                     authorized: false,
                     expires: Instant::now() + JOIN_TIMEOUT,
@@ -1052,9 +1205,14 @@ fn handle_authorized(
             payload,
         } => {
             ensure!(
-                session_id.len() == 43 && payload.len() <= MAX_MESSAGE - 256,
+                session_id.len() == 43 && payload.len() <= MAX_SIGNAL_MESSAGE,
                 "invalid message"
             );
+            // Escaping can multiply the payload: bound what is actually sent, so
+            // an oversized signal costs its sender's socket and nobody else's.
+            let text =
+                json!({"type":"signal","sessionId":session_id,"payload":payload}).to_string();
+            ensure!(text.len() <= MAX_SIGNAL_MESSAGE, "invalid message");
             let r = s.registry.lock().unwrap();
             let session = r
                 .sessions
@@ -1072,14 +1230,34 @@ fn handle_authorized(
                 }
                 _ => anyhow::bail!("invalid message"),
             };
+            ensure!(send_text(&r, destination, text), "backpressure");
+        }
+        Incoming::End { session_id, reason } => {
             ensure!(
-                send(
-                    &r,
-                    destination,
-                    json!({"type":"signal","sessionId":session_id,"payload":payload})
-                ),
-                "backpressure"
+                matches!(role, Role::Connector(_))
+                    && session_id.len() == 43
+                    && reason.as_deref().is_none_or(|reason| reason == "busy"),
+                "invalid message"
             );
+            let mut r = s.registry.lock().unwrap();
+            // Both ends race to close a session: one that is already gone is not
+            // an error. A connector can end only what is routed to itself.
+            if let Some(browser) = r
+                .sessions
+                .get(&session_id)
+                .filter(|v| v.connector == id)
+                .map(|v| v.browser)
+            {
+                // A fixed code, so the browser can say why instead of retrying blind.
+                if reason.is_some() {
+                    send(
+                        &r,
+                        browser,
+                        json!({"type":"error","message":"computer busy","code":"computer-busy"}),
+                    );
+                }
+                ended(&mut r, &session_id);
+            }
         }
         Incoming::Shares {} => {
             let Role::Connector(machine) = &*role else {
@@ -1251,6 +1429,65 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn per_address_limits_follow_the_client_behind_a_named_proxy() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let named = |value: &str, name: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            headers
+        };
+        let forwarded = named("198.51.100.7, 203.0.113.9", "x-forwarded-for");
+        let proxy = ip("10.0.0.1");
+        // Anyone can send the header; only the operator's proxy is believed.
+        let direct = Clients::Public(Arc::from(vec![]));
+        assert_eq!(direct.address(proxy, &forwarded), proxy);
+        let behind = Clients::Public(Arc::from(vec![proxy]));
+        assert_eq!(behind.address(proxy, &forwarded), ip("203.0.113.9"));
+        assert_eq!(behind.address(ip("10.0.0.2"), &forwarded), ip("10.0.0.2"));
+        assert_eq!(behind.address(proxy, &HeaderMap::new()), proxy);
+        // The internal header means nothing on the public listener.
+        assert_eq!(behind.address(proxy, &named("203.0.113.9", PEER_IP)), proxy);
+        // One IPv6 client holds a whole /64 and is counted as one.
+        assert_eq!(
+            direct.address(ip("2001:db8:1:2:3:4:5:6"), &HeaderMap::new()),
+            ip("2001:db8:1:2::")
+        );
+        // The private socket believes the main relay, and nothing else.
+        let local = ip("127.0.0.1");
+        assert_eq!(
+            Clients::Private.address(local, &named("203.0.113.9", PEER_IP)),
+            ip("203.0.113.9")
+        );
+        assert_eq!(Clients::Private.address(local, &forwarded), local);
+        assert_eq!(
+            Clients::Private.address(local, &named("junk", PEER_IP)),
+            local
+        );
+        // Handlers read the client where they used to read the socket peer.
+        let app = Router::new()
+            .route(
+                "/",
+                get(|ConnectInfo(client): ConnectInfo<SocketAddr>| async move {
+                    client.ip().to_string()
+                }),
+            )
+            .layer(middleware::from_fn_with_state(behind, client_address))
+            .layer(axum::Extension(ConnectInfo(SocketAddr::new(proxy, 4321))));
+        let response = app
+            .oneshot(
+                Request::get("/")
+                    .header("x-forwarded-for", "203.0.113.9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"203.0.113.9");
+    }
 
     fn config() -> RelayConfig {
         RelayConfig {
@@ -1267,14 +1504,54 @@ mod tests {
     }
     fn peer(s: &Relay, id: u64) -> mpsc::Receiver<Outbound> {
         let (tx, rx) = mpsc::channel(32);
-        s.registry.lock().unwrap().peers.insert(
-            id,
-            Peer {
-                tx,
-                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        s.registry
+            .lock()
+            .unwrap()
+            .peers
+            .insert(id, Peer::new(tx, IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        rx
+    }
+    /// A connection from 192.0.2.`host`.
+    fn peer_at(s: &Relay, id: u64, host: u8) -> mpsc::Receiver<Outbound> {
+        let rx = peer(s, id);
+        s.registry.lock().unwrap().peers.get_mut(&id).unwrap().ip =
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, host));
+        rx
+    }
+    fn text(rx: &mut mpsc::Receiver<Outbound>) -> Value {
+        match rx.try_recv().unwrap().message {
+            Message::Text(text) => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected text"),
+        }
+    }
+    fn room(s: &Relay, machine: &str, owner: u64) {
+        s.registry.lock().unwrap().rooms.insert(
+            machine.into(),
+            Room {
+                owner,
+                principal: None,
+                shares: false,
+                share_requests: Bucket::with_rate(10.0),
             },
         );
-        rx
+    }
+    fn join(s: &Relay, id: u64, machine: &str) -> Result<String> {
+        let mut role = Role::Fresh;
+        handle(
+            s,
+            id,
+            true,
+            "n",
+            &mut role,
+            Incoming::Join {
+                machine_id: machine.into(),
+                browser_key: None,
+            },
+        )?;
+        match role {
+            Role::Browser(sid) => Ok(sid),
+            _ => panic!("joined without a session"),
+        }
     }
     #[tokio::test]
     async fn mode_preserves_legacy_fields_and_adds_build() {
@@ -1503,10 +1780,12 @@ mod tests {
         assert!(s.registry.lock().unwrap().rooms.is_empty());
     }
     #[test]
-    fn signed_registration_replay_and_duplicate() {
+    fn signed_registration_replay_and_replacement() {
         use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-        let s = state();
-        let _rx1 = peer(&s, 1);
+        let mut s = state();
+        // A reconnecting computer needs no free room: it reuses its own.
+        s.config.max_rooms = 1;
+        let mut rx1 = peer(&s, 1);
         let _rx2 = peer(&s, 2);
         let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
         let public_key =
@@ -1527,17 +1806,62 @@ mod tests {
         };
         let mut owner = Role::Fresh;
         handle(&s, 1, false, "nonce1", &mut owner, make("nonce1")).unwrap();
+        let registered = text(&mut rx1);
+        assert_eq!(
+            (&registered["type"], &registered["end"]),
+            (&json!("registered"), &json!(true))
+        );
+        // A signature over another connection's nonce proves nothing here.
         assert!(handle(&s, 2, false, "nonce2", &mut Role::Fresh, make("nonce1")).is_err());
-        assert!(handle(&s, 2, false, "nonce2", &mut Role::Fresh, make("nonce2")).is_err());
         assert_eq!(s.registry.lock().unwrap().rooms[&machine].owner, 1);
         // Delayed cleanup of a rejected connection cannot erase the original.
         cleanup(&s, 2);
         assert_eq!(s.registry.lock().unwrap().rooms[&machine].owner, 1);
-        cleanup(&s, 1);
-        let _rx2 = peer(&s, 2);
+        // The old registration serves a browser and a shared-pane reader.
+        let mut browser_rx = peer(&s, 3);
+        let sid = join(&s, 3, &machine).unwrap();
+        assert_eq!(text(&mut rx1)["type"], "session");
+        assert_eq!(text(&mut browser_rx)["type"], "session");
+        let (reply, mut reader) = oneshot::channel();
+        s.registry.lock().unwrap().pending.insert(
+            "request".into(),
+            Pending {
+                connector: 1,
+                reply,
+            },
+        );
+        // The same key over this connection's own nonce is the computer coming
+        // back while the relay still holds its stale socket: it takes over now.
+        let mut rx2 = peer(&s, 2);
         handle(&s, 2, false, "nonce2", &mut Role::Fresh, make("nonce2")).unwrap();
+        assert_eq!(text(&mut rx2)["type"], "registered");
+        {
+            let r = s.registry.lock().unwrap();
+            assert_eq!(r.rooms[&machine].owner, 2);
+            assert!(!r.peers.contains_key(&1) && r.peers.contains_key(&2));
+            assert!(r.sessions.is_empty() && r.pending.is_empty());
+        }
+        // Its sessions end cleanly on both sides, readers are answered at once,
+        // and the old socket is closed by dropping its queue.
+        let ended = text(&mut browser_rx);
+        assert_eq!(
+            (&ended["type"], &ended["sessionId"]),
+            (&json!("ended"), &json!(sid))
+        );
+        assert_eq!(text(&mut rx1)["type"], "ended");
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(reader.try_recv().is_err());
+        // The old connection's late cleanup cannot erase its replacement, and
+        // the old role can no longer act for the computer.
         cleanup(&s, 1);
         assert_eq!(s.registry.lock().unwrap().rooms[&machine].owner, 2);
+        assert!(handle(&s, 1, false, "nonce1", &mut owner, Incoming::Shares {}).is_err());
+        let _rx4 = peer(&s, 4);
+        let sid = join(&s, 4, &machine).unwrap();
+        assert_eq!(text(&mut rx2)["sessionId"], sid);
     }
     #[tokio::test]
     async fn shared_pane_is_answered_by_its_computer_and_rendered_sandboxed() {
@@ -1796,36 +2120,15 @@ mod tests {
             )
             .is_err()
         );
+        // Four addresses with one pending join each: a fifth join from one of
+        // them is refused, since nobody holds more than it does.
         for id in 3..7 {
-            let _rx = peer(&s, id);
-            handle(
-                &s,
-                id,
-                true,
-                "n",
-                &mut Role::Fresh,
-                Incoming::Join {
-                    machine_id: machine.clone(),
-                    browser_key: None,
-                },
-            )
-            .unwrap();
+            let _rx = peer_at(&s, id, id as u8);
+            join(&s, id, &machine).unwrap();
         }
-        let _rx = peer(&s, 7);
-        assert!(
-            handle(
-                &s,
-                7,
-                true,
-                "n",
-                &mut Role::Fresh,
-                Incoming::Join {
-                    machine_id: machine.clone(),
-                    browser_key: None,
-                }
-            )
-            .is_err()
-        );
+        let _rx = peer_at(&s, 7, 3);
+        assert!(join(&s, 7, &machine).is_err());
+        assert_eq!(s.registry.lock().unwrap().sessions.len(), 5);
         assert!(
             handle(
                 &s,
@@ -1844,6 +2147,239 @@ mod tests {
         assert!(s.registry.lock().unwrap().sessions.is_empty());
         assert!(s.registry.lock().unwrap().rooms.is_empty());
     }
+    /// The browser connections whose joins are still waiting, in order.
+    fn pending(s: &Relay) -> Vec<u64> {
+        let r = s.registry.lock().unwrap();
+        let mut browsers: Vec<u64> = r
+            .sessions
+            .values()
+            .filter(|v| !v.authorized)
+            .map(|v| v.browser)
+            .collect();
+        browsers.sort();
+        browsers
+    }
+    #[test]
+    fn one_address_cannot_hold_every_pending_slot() {
+        let s = state();
+        let mut connector_rx = peer(&s, 1);
+        let machine = "a".repeat(43);
+        room(&s, &machine, 1);
+        // Joins are made distinguishable in age without waiting.
+        let age = |sid: &str, seconds: u64| {
+            s.registry
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(sid)
+                .unwrap()
+                .expires -= Duration::from_secs(seconds);
+        };
+        // One address keeps re-joining: it only ever replaces its own oldest
+        // join, which is ended on both sides, and never exceeds its share.
+        let mut hoarder: Vec<_> = (10..14).map(|id| peer_at(&s, id, 1)).collect();
+        let first = join(&s, 10, &machine).unwrap();
+        age(&first, 2);
+        let second = join(&s, 11, &machine).unwrap();
+        age(&second, 1);
+        assert_eq!(pending(&s), [10, 11]);
+        let third = join(&s, 12, &machine).unwrap();
+        assert_eq!(pending(&s), [11, 12]);
+        assert_eq!(text(&mut hoarder[0])["type"], "session");
+        let ended = text(&mut hoarder[0]);
+        assert_eq!(
+            (&ended["type"], &ended["sessionId"]),
+            (&json!("ended"), &json!(first))
+        );
+        let mut seen = vec![];
+        while let Ok(message) = connector_rx.try_recv() {
+            let Message::Text(text) = message.message else {
+                panic!()
+            };
+            let value: Value = serde_json::from_str(&text).unwrap();
+            seen.push((
+                value["type"].as_str().unwrap().to_owned(),
+                value["sessionId"].as_str().unwrap().to_owned(),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [
+                ("session".to_owned(), first.clone()),
+                ("session".to_owned(), second.clone()),
+                ("ended".to_owned(), first),
+                ("session".to_owned(), third.clone()),
+            ]
+        );
+        // Everybody else still gets in: two more addresses fill the computer.
+        let _others: Vec<_> = (20..23).map(|id| peer_at(&s, id, id as u8)).collect();
+        join(&s, 20, &machine).unwrap();
+        join(&s, 21, &machine).unwrap();
+        assert_eq!(pending(&s), [11, 12, 20, 21]);
+        // When it is full, a newcomer displaces the oldest join of the address
+        // that holds the most, never one of an address with a single join.
+        join(&s, 22, &machine).unwrap();
+        assert_eq!(pending(&s), [12, 20, 21, 22]);
+        // An authorized session is neither counted nor ever displaced.
+        s.registry
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&third)
+            .unwrap()
+            .authorized = true;
+        join(&s, 13, &machine).unwrap();
+        assert_eq!(pending(&s), [13, 20, 21, 22]);
+        assert!(s.registry.lock().unwrap().sessions[&third].authorized);
+        // Slots are per computer.
+        let _other_connector = peer(&s, 2);
+        let other = "b".repeat(43);
+        room(&s, &other, 2);
+        let _rx = peer_at(&s, 30, 1);
+        join(&s, 30, &other).unwrap();
+        assert_eq!(pending(&s), [13, 20, 21, 22, 30]);
+    }
+    #[test]
+    fn connector_ends_a_session_it_will_not_serve() {
+        let s = state();
+        let mut connector_rx = peer(&s, 1);
+        let mut other_rx = peer(&s, 2);
+        let machine = "a".repeat(43);
+        room(&s, &machine, 1);
+        room(&s, &"b".repeat(43), 2);
+        let mut connector = Role::Connector(machine.clone());
+        let mut other = Role::Connector("b".repeat(43));
+        let end = |id: u64, role: &mut Role, sid: &str, reason: Option<&str>| {
+            handle(
+                &s,
+                id,
+                false,
+                "n",
+                role,
+                Incoming::End {
+                    session_id: sid.into(),
+                    reason: reason.map(str::to_owned),
+                },
+            )
+        };
+        let mut browser_rx = peer(&s, 3);
+        let sid = join(&s, 3, &machine).unwrap();
+        text(&mut browser_rx);
+        text(&mut connector_rx);
+        // Only its own connector may end it; a browser or a stranger may not,
+        // and an invented reason is a protocol violation.
+        end(2, &mut other, &sid, None).unwrap();
+        assert!(end(3, &mut Role::Browser(sid.clone()), &sid, None).is_err());
+        assert!(end(1, &mut connector, &sid, Some("because")).is_err());
+        assert!(end(1, &mut connector, "short", None).is_err());
+        assert_eq!(s.registry.lock().unwrap().sessions.len(), 1);
+        assert!(browser_rx.try_recv().is_err() && other_rx.try_recv().is_err());
+        // A full computer: the browser learns why, then the session is gone.
+        end(1, &mut connector, &sid, Some("busy")).unwrap();
+        let error = text(&mut browser_rx);
+        assert_eq!(
+            (&error["type"], &error["code"]),
+            (&json!("error"), &json!("computer-busy"))
+        );
+        assert_eq!(text(&mut browser_rx)["type"], "ended");
+        assert_eq!(text(&mut connector_rx)["type"], "ended");
+        assert!(s.registry.lock().unwrap().sessions.is_empty());
+        // Ending it again, after the browser left, is not an error.
+        end(1, &mut connector, &sid, None).unwrap();
+        // Without a reason the browser just sees the session end.
+        let mut browser_rx = peer(&s, 4);
+        let sid = join(&s, 4, &machine).unwrap();
+        text(&mut browser_rx);
+        end(1, &mut connector, &sid, None).unwrap();
+        assert_eq!(text(&mut browser_rx)["type"], "ended");
+        // The wire form the connector sends.
+        assert!(matches!(
+            serde_json::from_str::<Incoming>(
+                &json!({"type":"end","sessionId":sid,"reason":"busy"}).to_string()
+            ),
+            Ok(Incoming::End { .. })
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Incoming>(&json!({"type":"end","sessionId":sid}).to_string()),
+            Ok(Incoming::End { reason: None, .. })
+        ));
+    }
+    #[test]
+    fn signals_are_bounded_as_sent_and_cost_only_their_sender() {
+        let s = state();
+        let mut connector_rx = peer(&s, 1);
+        let machine = "a".repeat(43);
+        room(&s, &machine, 1);
+        let mut browser_rx = peer(&s, 2);
+        let sid = join(&s, 2, &machine).unwrap();
+        text(&mut browser_rx);
+        text(&mut connector_rx);
+        let mut browser = Role::Browser(sid.clone());
+        let mut signal = |payload: String| {
+            handle(
+                &s,
+                2,
+                true,
+                "n",
+                &mut browser,
+                Incoming::Signal {
+                    session_id: sid.clone(),
+                    payload,
+                },
+            )
+        };
+        // An unauthenticated browser cannot make the relay forward more than a
+        // connector accepts, whether by size or by characters that grow when
+        // escaped. The error closes that browser's socket, nothing else.
+        assert!(signal("x".repeat(MAX_SIGNAL_MESSAGE + 1)).is_err());
+        assert!(signal("x".repeat(MAX_SIGNAL_MESSAGE)).is_err());
+        assert!(signal("\"".repeat(MAX_SIGNAL_MESSAGE / 2)).is_err());
+        assert!(signal("\u{1}".repeat(MAX_SIGNAL_MESSAGE / 5)).is_err());
+        assert!(connector_rx.try_recv().is_err());
+        assert_eq!(s.registry.lock().unwrap().sessions.len(), 1);
+        // The largest signal that is forwarded fits a connector with margin.
+        signal("x".repeat(MAX_SIGNAL_MESSAGE - 128)).unwrap();
+        let Message::Text(forwarded) = connector_rx.try_recv().unwrap().message else {
+            panic!()
+        };
+        assert!(forwarded.len() <= MAX_SIGNAL_MESSAGE);
+        signal("opaque \"sdp\"".into()).unwrap();
+        assert_eq!(text(&mut connector_rx)["payload"], "opaque \"sdp\"");
+    }
+    #[test]
+    fn a_peer_that_stops_reading_exhausts_only_its_own_byte_budget() {
+        let s = state();
+        // Nobody drains this connection's queue.
+        let _slow = peer(&s, 1);
+        let mut healthy = peer(&s, 2);
+        let message = "x".repeat(MAX_SIGNAL_MESSAGE - 64);
+        let send_to = |id: u64| send_text(&s.registry.lock().unwrap(), id, message.clone());
+        let mut queued = 0;
+        while send_to(1) {
+            queued += 1;
+        }
+        // Far fewer than the 32 queue slots, and a small share of the global budget.
+        assert!((1..32).contains(&queued));
+        assert!(queued * message.len() <= PEER_QUEUE_BYTES);
+        let global = s.registry.lock().unwrap().queue_budget.available_permits();
+        assert!(global >= 64 * 1024 * 1024 - PEER_QUEUE_BYTES);
+        // Everyone else is unaffected, and their bytes come back once written.
+        assert!(send_to(2));
+        healthy.try_recv().unwrap();
+        for _ in 0..8 {
+            assert!(send_to(2));
+            drop(healthy.try_recv().unwrap());
+        }
+        assert!(!send_to(1));
+        let r = s.registry.lock().unwrap();
+        assert_eq!(r.queue_budget.available_permits(), global);
+        assert_eq!(
+            r.peers[&2].queue_budget.available_permits(),
+            PEER_QUEUE_BYTES
+        );
+        // A largest signal always fits an idle connection.
+        const { assert!(MAX_SIGNAL_MESSAGE * 2 <= PEER_QUEUE_BYTES) };
+    }
     #[test]
     fn authorized_sessions_do_not_expire_while_endpoints_are_connected() {
         let s = state();
@@ -1854,6 +2390,7 @@ mod tests {
             Session {
                 machine: "machine".into(),
                 browser: 1,
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 connector: 2,
                 authorized: true,
                 expires: Instant::now() - Duration::from_secs(1),
@@ -1896,6 +2433,7 @@ mod tests {
             Session {
                 machine: "x".into(),
                 browser: 1,
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 connector: 2,
                 authorized: false,
                 expires: Instant::now() - Duration::from_secs(1),
