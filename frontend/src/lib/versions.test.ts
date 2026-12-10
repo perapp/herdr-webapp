@@ -4,7 +4,9 @@ import { emptyState, parseState } from './schema';
 import { sourceBuild } from '../../buildInfo';
 const a = 'a'.repeat(40), b = 'b'.repeat(40), iso = '2026-06-03T14:05:06+02:00';
 afterEach(() => { vi.unstubAllGlobals(); });
-function compiled() { vi.stubGlobal('__HERDR_APP_VERSION__', '0.0.8'); vi.stubGlobal('__HERDR_SOURCE_REVISION__', a); vi.stubGlobal('__HERDR_SOURCE_COMMIT_DATE__', iso); vi.stubGlobal('__HERDR_SOURCE_DIRTY__', false); }
+function compiled() { vi.stubGlobal('__HERDR_APP_VERSION__', '0.0.8'); vi.stubGlobal('__HERDR_SOURCE_REVISION__', a); vi.stubGlobal('__HERDR_SOURCE_COMMIT_DATE__', iso); vi.stubGlobal('__HERDR_SOURCE_DIRTY__', false);
+  // A checkout at a version tag compiles its release version in; this build is not one.
+  vi.stubGlobal('__HERDR_RELEASE_VERSION__', null); }
 describe('version provenance', () => {
   it('keeps loaded assets separate from newer server builds', () => {
     compiled();
