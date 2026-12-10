@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FramedChannel, encodeFrame, decodeFrame, MAX_FRAME_BYTES, MAX_MESSAGE_BYTES,
-  MAX_BUFFERED_BYTES, PARTIAL_TIMEOUT_MS, SEND_TIMEOUT_MS,
+  MAX_BUFFERED_BYTES, PARTIAL_TIMEOUT_MS, SEND_STALL_MS, sendProgressed,
 } from './peerFrames';
 
 class Channel extends EventTarget {
@@ -136,18 +136,55 @@ describe('FramedChannel', () => {
     expect(channel.bufferedAmount).toBeLessThanOrEqual(MAX_BUFFERED_BYTES);
     framed.close();
   });
-  it('times out blocked sends and rejects all queued work without replay', async () => {
+  it('fails stalled sends and rejects all queued work without replay', async () => {
     vi.useFakeTimers();
     const { channel, framed, onerror } = setup();
     channel.bufferedAmount = MAX_BUFFERED_BYTES;
-    const first = expect(framed.send('one')).rejects.toThrow('timed out');
-    const second = expect(framed.send('two')).rejects.toThrow('timed out');
-    vi.advanceTimersByTime(SEND_TIMEOUT_MS);
+    const first = expect(framed.send('one')).rejects.toThrow('stalled');
+    // Joining a blocked queue is not progress and does not extend the wait.
+    vi.advanceTimersByTime(SEND_STALL_MS - 1);
+    const second = expect(framed.send('two')).rejects.toThrow('stalled');
+    expect(onerror).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
     await Promise.all([first, second]);
     channel.flush();
     expect(channel.frames).toHaveLength(0);
     expect(onerror).toHaveBeenCalledTimes(1);
     await expect(framed.send('offline')).rejects.toThrow('closed');
+  });
+  it('treats a slowly draining buffer as backpressure, not a timeout', async () => {
+    vi.useFakeTimers();
+    const { channel, framed, onerror } = setup();
+    const sent = framed.send(new Uint8Array(MAX_BUFFERED_BYTES * 2));
+    const first = channel.frames.length;
+    // One frame leaves per stall period: far too slow for the low-water event.
+    for (let i = 0; i < 6; i++) { channel.bufferedAmount -= MAX_FRAME_BYTES; vi.advanceTimersByTime(SEND_STALL_MS); }
+    expect(onerror).not.toHaveBeenCalled(); expect(channel.frames).toHaveLength(first);
+    // The low-water event restarts the wait and hands over more frames.
+    vi.advanceTimersByTime(SEND_STALL_MS - 1); channel.flush();
+    expect(channel.frames.length).toBeGreaterThan(first);
+    vi.advanceTimersByTime(SEND_STALL_MS - 1); expect(onerror).not.toHaveBeenCalled();
+    channel.flush(); channel.flush(); await sent;
+    expect(vi.getTimerCount()).toBe(0);
+    framed.close();
+  });
+  it('still fails a channel whose buffer stops draining, or only trickles', async () => {
+    vi.useFakeTimers();
+    for (const trickle of [0, MAX_FRAME_BYTES - 1]) {
+      const { channel, framed, onerror } = setup();
+      const sent = expect(framed.send(new Uint8Array(MAX_BUFFERED_BYTES * 2))).rejects.toThrow('Peer send stalled');
+      channel.bufferedAmount -= MAX_FRAME_BYTES; vi.advanceTimersByTime(SEND_STALL_MS);
+      expect(onerror).not.toHaveBeenCalled();
+      channel.bufferedAmount -= trickle; vi.advanceTimersByTime(SEND_STALL_MS); await sent;
+      expect(onerror).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'Peer send stalled' }));
+      expect(channel.readyState).toBe('closed'); expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+  it('counts only a whole frame leaving the buffer as progress', () => {
+    expect(sendProgressed(MAX_BUFFERED_BYTES, MAX_BUFFERED_BYTES)).toBe(false);
+    expect(sendProgressed(MAX_BUFFERED_BYTES, MAX_BUFFERED_BYTES - MAX_FRAME_BYTES + 1)).toBe(false);
+    expect(sendProgressed(MAX_BUFFERED_BYTES, MAX_BUFFERED_BYTES - MAX_FRAME_BYTES)).toBe(true);
+    expect(sendProgressed(1000, 2000)).toBe(false);
   });
   it.each(['bytes', 'count'])('bounds outgoing queued %s', async mode => {
     const { channel, framed } = setup();

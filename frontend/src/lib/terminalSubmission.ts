@@ -39,3 +39,17 @@ export class TerminalSubmission {
   }
   clear(): void { this.enter = false; this.paste = undefined; }
 }
+
+/** What a keyboard's own insertion (its clipboard row, dictation, a suggestion)
+ * must be sent as a paste: text with a line break in it. Browsers report that
+ * as typing, with no paste event, and then deliver it without its line breaks
+ * or as one flush that the submission guard has to drop. A line ending alone
+ * is Enter, not a paste, and stays with that guard.
+ */
+export function insertedPaste(event: { isTrusted: boolean; data?: string | null }): string | undefined {
+  const text = event.data;
+  if (!event.isTrusted || !text || !/[\r\n]/u.test(text) || !/[^\r\n]/u.test(text)) return undefined;
+  return text;
+}
+/** Text insertions a page may cancel and replace with a paste. */
+export const cancelableInsertions: readonly string[] = ['insertText', 'insertReplacementText'];

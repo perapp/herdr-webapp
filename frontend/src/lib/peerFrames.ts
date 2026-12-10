@@ -6,7 +6,10 @@ export const MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 export const MAX_PARTIAL_MESSAGES = 4;
 export const MAX_BUFFERED_BYTES = 512 * 1024;
 export const PARTIAL_TIMEOUT_MS = 10_000;
-export const SEND_TIMEOUT_MS = 2_000;
+// A queued send fails after this long without progress, not after this long in
+// the queue: a slow uplink that keeps draining is backpressure, not a stall.
+export const SEND_STALL_MS = 10_000;
+export const SEND_STALLED = 'Peer send stalled';
 const PAYLOAD_BYTES = MAX_FRAME_BYTES - FRAME_HEADER_BYTES;
 const magic = [72, 68, 82, 1];
 
@@ -70,13 +73,23 @@ interface Outgoing {
   kind: 0 | 1;
   resolve: () => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+}
+/** Progress while frames wait for buffer space: the browser's buffer must have
+ * shrunk by at least one frame since it was last seen. Between the limit and
+ * the low-water mark no event reports draining, so the stall check reads it.
+ */
+export function sendProgressed(seenBuffered: number, buffered: number): boolean {
+  return seenBuffered - buffered >= MAX_FRAME_BYTES;
 }
 
 /** One reliable ordered channel, one connection epoch. Never queues offline data. */
 export class FramedChannel {
   onmessage: ((data: string | ArrayBuffer) => void) | null = null;
   onerror: ((error: Error) => void) | null = null;
+  /** Why this channel failed. Set before the data channel closes, whose own
+   * close event may reach a listener ahead of onerror.
+   */
+  failure: Error | undefined;
   private readonly partials = new Map<number, PartialMessage>();
   private partialBytes = 0;
   private lastIncomingId = 0;
@@ -85,6 +98,8 @@ export class FramedChannel {
   private outgoingBytes = 0;
   private stopped = false;
   private draining = false;
+  private stall: ReturnType<typeof setTimeout> | undefined;
+  private seenBuffered = 0;
 
   constructor(private readonly channel: RTCDataChannel) {
     if (!channel.ordered || channel.maxRetransmits != null || channel.maxPacketLifeTime != null) {
@@ -114,8 +129,7 @@ export class FramedChannel {
       if (this.nextOutgoingId > 0xffffffff) throw new Error('Peer message IDs exhausted');
       const id = this.nextOutgoingId++;
       return new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => this.fail(new Error('Peer send timed out')), SEND_TIMEOUT_MS);
-        this.outgoing.push({ id, bytes, offset: 0, kind: typeof data === 'string' ? 0 : 1, resolve, reject, timer });
+        this.outgoing.push({ id, bytes, offset: 0, kind: typeof data === 'string' ? 0 : 1, resolve, reject });
         this.outgoingBytes += bytes.byteLength;
         this.drain();
       });
@@ -172,9 +186,26 @@ export class FramedChannel {
     if (delivered !== undefined) this.onmessage?.(delivered);
   };
 
-  private readonly drain = (): void => {
+  /** One stall timer for the whole queue. It restarts when a frame is handed to
+   * the data channel or the buffer reports low, and is not extended by more
+   * work merely joining a blocked queue.
+   */
+  private watch(): void {
+    clearTimeout(this.stall); this.stall = undefined;
+    if (this.stopped || !this.outgoing.length) return;
+    this.seenBuffered = this.channel.bufferedAmount;
+    this.stall = setTimeout(this.stalled, SEND_STALL_MS);
+  }
+  private readonly stalled = (): void => {
+    this.stall = undefined;
+    if (sendProgressed(this.seenBuffered, this.channel.bufferedAmount)) this.watch();
+    else this.fail(new Error(SEND_STALLED));
+  };
+
+  private readonly drain = (event?: Event): void => {
     if (this.stopped || this.draining) return;
     this.draining = true;
+    let progressed = !!event;
     try {
       while (this.outgoing.length) {
         if (this.channel.readyState !== 'open') throw new Error('Peer channel is not open');
@@ -185,11 +216,10 @@ export class FramedChannel {
         if (this.channel.bufferedAmount + frameSize > MAX_BUFFERED_BYTES) break;
         this.channel.send(encodeFrame({ id: job.id, total: job.bytes.byteLength, offset: job.offset,
           kind: job.kind, payload: job.bytes.subarray(job.offset, end) }));
-        job.offset = end;
+        job.offset = end; progressed = true;
         if (end === job.bytes.byteLength) {
           this.outgoing.shift();
           this.outgoingBytes -= job.bytes.byteLength;
-          clearTimeout(job.timer);
           job.resolve();
         }
       }
@@ -198,10 +228,12 @@ export class FramedChannel {
     } finally {
       this.draining = false;
     }
+    if (progressed || !this.stall) this.watch();
   };
 
   private fail(error: Error): void {
     if (this.stopped) return;
+    this.failure = error;
     this.stop(error);
     this.onerror?.(error);
   }
@@ -216,8 +248,8 @@ export class FramedChannel {
     for (const partial of this.partials.values()) clearTimeout(partial.timer);
     this.partials.clear();
     this.partialBytes = 0;
+    clearTimeout(this.stall); this.stall = undefined;
     for (const job of this.outgoing.splice(0)) {
-      clearTimeout(job.timer);
       job.reject(error);
     }
     this.outgoingBytes = 0;

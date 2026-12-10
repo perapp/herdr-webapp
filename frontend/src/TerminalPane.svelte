@@ -3,7 +3,7 @@
   import { reloadContext } from './lib/mainReload';
   import type { ReloadSafety } from './lib/mainReload';
   const reloadSafety = getContext<ReloadSafety | undefined>(reloadContext);
-  import { onTransportChange, transportLive, transportSocket } from './lib/transport';
+  import { onTransportChange, transportLive, transportPaused, transportSocket } from './lib/transport';
   import type { SocketLike } from './lib/transport';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
@@ -12,7 +12,7 @@
   import { openTerminalLink } from './lib/terminalLinks';
   import { terminalInput } from './lib/terminalInput';
   import type { InputSource } from './lib/terminalInput';
-  import { TerminalSubmission } from './lib/terminalSubmission';
+  import { TerminalSubmission, cancelableInsertions, insertedPaste } from './lib/terminalSubmission';
   import '@xterm/xterm/css/xterm.css';
   import { binaryInput, inputChunks, retryDelay, validSize } from './lib/input';
   import { record } from './lib/schema';
@@ -23,7 +23,7 @@
   import { cellAtPoint, dragRange, handlePlaces, selectCells } from './lib/selection';
   import type { CellRange, HandlePlace } from './lib/selection';
   import { initializeFontSize, watchFontSize } from './lib/fontSize';
-  import { imageAccept, imageReference, uploadImage } from './lib/attachments';
+  import { imageReference, isImage, uploadAttachment } from './lib/attachments';
   import { errorMessage } from './lib/api';
   import AgentIndicator from './AgentIndicator.svelte';
   import ProgramIcon from './ProgramIcon.svelte';
@@ -42,7 +42,7 @@
   let attached = $state(false);
   let reconnect: () => void = () => {};
   let focusTerminal: () => void = () => onfocus();
-  let sendKey: (event: MouseEvent, data: string) => void = () => {};
+  let sendKey: (event: MouseEvent, data: string, focus?: boolean) => void = () => {};
   let prepareInsertion: (event: Event) => (text: string) => boolean = () => () => false;
   let copyScreen: (event: MouseEvent) => Promise<void> = async () => {};
   let jumpBottom: () => void = () => {};
@@ -74,15 +74,19 @@
   let repeatTimer: ReturnType<typeof setTimeout> | undefined;
   let repeated = false;
   function stopRepeat() { clearTimeout(repeatTimer); repeatTimer = undefined; }
+  // A key row removed under a held key sends no pointer event to end the repeat.
+  $effect(() => { if (!showKeys) stopRepeat(); });
   /** Held arrow keys repeat like hardware keys. The originating trusted press
-   * authorizes each repeat; release, cancel, leave or disconnect stops it.
+   * authorizes each repeat; release, cancel, leave, disconnect or the key row
+   * going away stops it. A repeat is not a gesture: it sends without focusing,
+   * so it cannot reopen a keyboard the user dismissed while holding the key.
    */
   function pressKey(event: PointerEvent, key: { data: string; repeat?: boolean }) {
     event.preventDefault(); stopRepeat(); repeated = false;
     if (!key.repeat || !event.isTrusted) return;
     const tick = () => {
-      if (!attached) { stopRepeat(); return; }
-      repeated = true; sendKey(event, key.data);
+      if (!attached || !showKeys || !visible) { stopRepeat(); return; }
+      repeated = true; sendKey(event, key.data, false);
       repeatTimer = setTimeout(tick, 70);
     };
     repeatTimer = setTimeout(tick, 400);
@@ -90,7 +94,8 @@
   function releaseKey(event: MouseEvent, data: string) {
     stopRepeat();
     // The click ending a repeating hold already sent its keys.
-    if (repeated) { repeated = false; return; }
+    // That click is the gesture, and focuses as the click of a tap does.
+    if (repeated) { repeated = false; if (event.isTrusted) focusTerminal(); return; }
     sendKey(event, data);
   }
   function toggleModifier(event: MouseEvent, key: 'ctrl' | 'alt') {
@@ -126,15 +131,16 @@
     uploadBusy = true; uploadError = '';
     let timedOut = false;
     try {
-      // A phone's image picker puts the page in the background, which can drop
-      // the terminal connection. Returning with an image used to do nothing at
+      // A phone's file picker puts the page in the background, which can drop
+      // the terminal connection. Returning with a file used to do nothing at
       // all while it reconnected. Wait briefly for this pane, then say so.
+      const kind = isImage(file) ? 'image' : 'file', Kind = isImage(file) ? 'Image' : 'File';
       if (!attached) {
-        uploadStatus = 'Reconnecting… the image attaches when the terminal is back.';
+        uploadStatus = `Reconnecting… the ${kind} attaches when the terminal is back.`;
         const deadline = performance.now() + 10_000;
         while (!attached && !signal.aborted && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
         if (signal.aborted) return;
-        if (!attached) { uploadStatus = ''; uploadError = 'The terminal was still reconnecting. Attach the image again.'; return; }
+        if (!attached) { uploadStatus = ''; uploadError = `The terminal was still reconnecting. Attach the ${kind} again.`; return; }
       }
       // The insertion target is the connection that is live now, after any wait.
       const insert = prepareInsertion(event);
@@ -143,19 +149,21 @@
       // otherwise keep the paperclip busy, and every later attach ignored.
       const stall = setTimeout(() => { timedOut = true; uploadController?.abort(); }, 30_000);
       let path: string;
-      try { path = await uploadImage(address, file, signal); } finally { clearTimeout(stall); }
+      try { path = await uploadAttachment(address, file, signal); } finally { clearTimeout(stall); }
       if (signal.aborted) return;
       if (!insert(imageReference(path))) {
-        uploadStatus = ''; uploadError = 'Image uploaded, but the terminal connection changed. Attach it again when connected.';
+        uploadStatus = ''; uploadError = `${Kind} uploaded, but the terminal connection changed. Attach it again when connected.`;
         return;
       }
-      uploadStatus = 'Image reference inserted. Add your message, then send it.';
+      uploadStatus = `${Kind} reference inserted. Add your message, then send it.`;
       // Shown as a line under the pane when the key rows are hidden: do not leave it there.
       const done = uploadStatus;
       setTimeout(() => { if (uploadStatus === done) uploadStatus = ''; }, 4000);
     } catch (e) {
-      if (timedOut) { uploadError = 'The upload did not finish within 30 seconds. Attach the image again.'; uploadStatus = ''; }
-      else if (!signal.aborted) { uploadError = errorMessage(e); uploadStatus = ''; }
+      if (timedOut) { uploadError = 'The upload did not finish within 30 seconds. Attach the file again.'; uploadStatus = ''; }
+      // Over a relay, a computer that predates file attachments refuses the
+      // named upload without saying why; images are unaffected.
+      else if (!signal.aborted) { uploadError = errorMessage(e) + (!isImage(file) && /^Upload invalid/.test(errorMessage(e)) ? ' If this computer runs an older Herdr web app, update it to attach files other than images.' : ''); uploadStatus = ''; }
     } finally { uploadBusy = false; finishUpload?.(); }
   }
 
@@ -223,8 +231,17 @@
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(resize);
     });
+    // Set only around an insertion this pane's own trusted gesture asked for.
+    let inserting = false;
+    // Set while xterm may still flush a composition this pane already pasted.
+    let pastedComposition = false;
     const sendInput = (data: string, binary = false, type: InputSource = 'input') => {
       if (!attached || socket?.readyState !== WebSocket.OPEN) return;
+      if (type === 'input' && !binary && pastedComposition) return;
+      // A concealed pane is still attached, and not every browser blurs a
+      // hidden textarea: typing must not reach a terminal nobody can see. Nor
+      // is it buffered across an interrupted link. Parser replies still flow.
+      if (type === 'input' && ((!visible && !inserting) || transportPaused())) return;
       if (type === 'input' && !binary && !submission.allow(data)) return;
       if (type === 'input') {
         for (const chunk of inputChunks(data)) {
@@ -273,6 +290,9 @@
       const buffer = term.buffer.active;
       parked ||= { bottom: buffer.viewportY >= buffer.baseY, line: buffer.viewportY };
       stopRepeat(); scrolling.reset();
+      // Chromium blurs an element that stops being rendered; Firefox does not.
+      // The pane shown instead is not focused: no keyboard without a gesture.
+      if (host.contains(document.activeElement)) term.blur();
     };
     reveal = () => {
       const was = parked; parked = undefined;
@@ -297,7 +317,7 @@
       try { await writeClipboard(text); uploadStatus = selection ? 'Selection copied.' : 'Visible screen copied.'; }
       catch { uploadError = 'The browser blocked copying. Tap the terminal first, then try Copy again.'; }
     };
-    term.attachCustomKeyEventHandler(event => { if (event.type === 'keydown') submission.markKey(event); return attached; });
+    term.attachCustomKeyEventHandler(event => { if (event.type === 'keydown') submission.markKey(event); return attached && visible; });
     let range: CellRange | undefined;
     const grid = () => host.querySelector('.xterm-screen');
     const placeHandles = () => {
@@ -348,9 +368,42 @@
     };
     // Capture mobile line-break and paste intent before xterm's handlers. A
     // compositionend, focus, redraw or resize is never submission permission.
-    const beforeInput = (event: Event) => { if (event instanceof InputEvent) submission.markInput(event); };
+    // A phone keyboard's clipboard row or dictation inserts text as typing: no
+    // paste event. With line breaks in it, the browser then splits the text
+    // and xterm sends it without them, or the submission guard drops the one
+    // flush whole, so a long paste arrived mangled or not at all. Send exactly
+    // that text as the paste it is: bracketed where the program asks for that,
+    // so its line breaks cannot submit anything there.
+    const pasteInserted = (event: { isTrusted: boolean; data?: string | null }) => {
+      const text = insertedPaste(event);
+      if (text === undefined || !attached || !visible || transportPaused()) return false;
+      submission.markPaste({ isTrusted: true, text });
+      term.paste(text);
+      return true;
+    };
+    const beforeInput = (event: Event) => {
+      if (!(event instanceof InputEvent)) return;
+      if (event.cancelable && !event.isComposing && cancelableInsertions.includes(event.inputType)
+        && pasteInserted({ isTrusted: event.isTrusted, data: event.data ?? event.dataTransfer?.getData('text/plain') })) {
+        // Never reaches the textarea, so xterm has nothing of it left to send.
+        event.preventDefault(); event.stopImmediatePropagation();
+        return;
+      }
+      submission.markInput(event);
+    };
+    const compositionEnd = (event: CompositionEvent) => {
+      // Not every browser marks composition events trusted, and xterm sends a
+      // composition's text on this same evidence: nothing is gained by asking.
+      if (!pasteInserted({ isTrusted: true, data: event.data })) return;
+      // A composition cannot be cancelled: xterm sends what it left in the
+      // textarea one task from now. That text was just pasted; drop the copy.
+      // The inner timer is queued after xterm's own, so it ends after that flush.
+      pastedComposition = true;
+      setTimeout(() => setTimeout(() => { pastedComposition = false; }, 0), 0);
+    };
     const paste = (event: ClipboardEvent) => submission.markPaste({ isTrusted: event.isTrusted, text: event.clipboardData?.getData('text/plain') || '' });
     host.addEventListener('beforeinput', beforeInput, true);
+    host.addEventListener('compositionend', compositionEnd, true);
     host.addEventListener('paste', paste, true);
     focusTerminal = () => { onfocus(); if (attached) term.focus(); };
     const clickTerminal = (event: MouseEvent) => {
@@ -360,20 +413,23 @@
       focusTerminal();
     };
     host.addEventListener('click', clickTerminal);
-    sendKey = (event, data) => {
-      if (!attached || !event.isTrusted) return;
+    sendKey = (event, data, focus = true) => {
+      if (!attached || !visible || transportPaused() || !event.isTrusted) return;
       const bytes = modified(data);
       submission.markShortcut(event, bytes);
-      sendInput(bytes); focusTerminal();
+      sendInput(bytes); if (focus) focusTerminal();
     };
     prepareInsertion = event => {
       const trusted = event.isTrusted, current = generation, target = socket;
       return text => {
         // An upload or clipboard read completing is not a new gesture. Never queue
         // across a reconnect, insert into a replacement pane, or summon the keyboard.
-        if (!trusted || disposed || !attached || generation !== current || socket !== target || target?.readyState !== WebSocket.OPEN) return false;
+        if (!trusted || disposed || !attached || transportPaused() || generation !== current || socket !== target || target?.readyState !== WebSocket.OPEN) return false;
         submission.markPaste({ isTrusted: trusted, text });
-        term.paste(text); // Same trusted gesture; no Enter or focus.
+        // Same trusted gesture; no Enter or focus. An image chosen for this pane
+        // still lands here if another pane was shown while it uploaded.
+        inserting = true;
+        try { term.paste(text); } finally { inserting = false; }
         return true;
       };
     };
@@ -385,7 +441,7 @@
       paletteAgent = agent;
     };
     insertCommand = (event, text, run) => {
-      if (!event.isTrusted || !isCommandText(text) || disposed || !attached || !commandTarget || commandTarget.generation !== generation || commandTarget.socket !== socket || socket?.readyState !== WebSocket.OPEN || commandTarget.agent !== agent) return false;
+      if (!event.isTrusted || !isCommandText(text) || disposed || !attached || !visible || transportPaused() || !commandTarget || commandTarget.generation !== generation || commandTarget.socket !== socket || socket?.readyState !== WebSocket.OPEN || commandTarget.agent !== agent) return false;
       // Never clear an existing draft or emulate an exclusive control lock.
       // Run is an explicit user action; ordinary Insert never sends Enter.
       submission.markPaste({ isTrusted: event.isTrusted, text });
@@ -509,7 +565,7 @@
       stopTransport();
       observer.disconnect(); socket?.close(); submission.clear(); scrolling.dispose(); inputSub.dispose();
       unmounted = true; stopPrefs(); gridSub.dispose(); stopRepeat(); scrollSub.dispose(); cursorSub.dispose(); selectionSub.dispose(); handleSub.dispose(); cancelAnimationFrame(placing); viewport?.removeEventListener('scroll', updateScrolled);
-      host.removeEventListener('beforeinput', beforeInput, true); host.removeEventListener('paste', paste, true);
+      host.removeEventListener('beforeinput', beforeInput, true); host.removeEventListener('compositionend', compositionEnd, true); host.removeEventListener('paste', paste, true);
       host.removeEventListener('click', clickTerminal);
       host.removeEventListener('focusin', focused); host.removeEventListener('focusout', blurred);
       stopAppearance(); stopFontSize();
@@ -568,10 +624,11 @@
         aria-hidden="true"><path d="M12 4v15 M5 13l7 7 7-7"/></svg>
     </button>{/if}
   </div>
-  <!-- Outside the key rows: a phone's image picker closes the keyboard, which
+  <!-- Outside the key rows: a phone's file picker closes the keyboard, which
        hides those rows. A picker inside them was destroyed before it could
-       report the chosen image, so attaching silently did nothing. -->
-  <input class="image-picker" bind:this={imagePicker} type="file" accept={imageAccept} aria-label="Choose image to attach" hidden
+       report the chosen file, so attaching silently did nothing. No `accept`:
+       any file can be attached, and phones then offer photos, camera and files. -->
+  <input class="image-picker" bind:this={imagePicker} type="file" aria-label="Choose a file or image to attach" hidden
     onchange={event => { void chooseImage(event.currentTarget.files?.[0], event); event.currentTarget.value = ''; }} />
   {#if !showKeys && (uploadError || uploadStatus)}<div
     class:error={!!uploadError}
@@ -660,11 +717,11 @@
       </button>{/if}
       <button
         class="attach-image"
-        aria-label={uploadBusy ? 'Uploading image' : 'Attach image'}
+        aria-label={uploadBusy ? 'Uploading file' : 'Attach file'}
         aria-busy={uploadBusy}
         disabled={!attached || uploadBusy}
         onclick={() => imagePicker?.click()}
-        title="Attach image · PNG, JPEG, GIF or WebP · up to 8 MiB">
+        title="Attach a file or image · up to 8 MiB">
         <svg
           width="18"
           height="18"

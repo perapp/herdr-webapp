@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PeerConnection, type ConnectionState } from './peerConnection';
+import { PeerConnection, DISCONNECT_GRACE_MS, GATHER_TIMEOUT_MS, gatherIce, usableCandidates, watchConnection, type ConnectionState } from './peerConnection';
 import { authTranscript, signalTranscript, sign, verify, saveComputer, listComputers, type Computer } from './peerCrypto';
 
 vi.mock('./peerCrypto', async importOriginal => ({
@@ -10,11 +10,11 @@ vi.mock('./peerCrypto', async importOriginal => ({
   listComputers: vi.fn(async () => [] as Computer[]),
 }));
 const services = vi.hoisted(() => [] as Array<{
-  sessionId: string; ready: () => void; lost: () => void; close: ReturnType<typeof vi.fn>;
+  sessionId: string; ready: () => void; lost: () => void; close: ReturnType<typeof vi.fn>; hold: ReturnType<typeof vi.fn>;
 }>);
 vi.mock('./peerService', () => ({
   PeerService: class {
-    close = vi.fn();
+    close = vi.fn(); hold = vi.fn();
     constructor(_pc: unknown, _channel: unknown, public sessionId: string, public ready: () => void, public lost: () => void) {
       services.push(this);
     }
@@ -196,6 +196,22 @@ describe('PeerConnection signaling authentication and epochs', () => {
     expect(plain.states.at(-1)?.denial).toBeUndefined();
     expect(plain.states.at(-1)?.status).toBe('Connection interrupted');
   });
+  it('says the computer is busy when it refuses a fifth browser, and keeps retrying', async () => {
+    const { socket, states } = setup();
+    await flush();
+    socket.receive({ type: 'challenge', nonce: 'relay-challenge' });
+    await flush();
+    socket.receive({ type: 'error', message: 'computer busy', code: 'computer-busy' });
+    await flush();
+    // The explanation alone ends nothing; the relay's `ended` does.
+    expect(states.at(-1)?.status).not.toBe('Computer busy');
+    socket.receive({ type: 'ended', sessionId: 'session' });
+    await flush();
+    expect(states.at(-1)?.status).toBe('Computer busy');
+    expect(states.at(-1)?.error).toContain('four browsers');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(Socket.instances).toHaveLength(2);
+  });
   it('joins and signs session-bound resume authentication, but never offers before verified acceptance', async () => {
     const { socket, states } = setup();
     expect(socket.url.href).toBe(`${origin.replace('https:', 'wss:')}/relay/socket`);
@@ -285,5 +301,122 @@ describe('PeerConnection signaling authentication and epochs', () => {
     signed(next, { kind: 'answer', sdp: 'fresh-answer' }, 2, 'session-2'); await flush();
     expect(Peer.instances[1].setRemoteDescription).toHaveBeenCalledWith({ type: 'answer', sdp: 'fresh-answer' });
     expect(oldPeer.setRemoteDescription).not.toHaveBeenCalled();
+  });
+});
+
+function change(peer: { connectionState: string; dispatchEvent(event: Event): boolean }, state: string) {
+  peer.connectionState = state; peer.dispatchEvent(new Event('connectionstatechange'));
+}
+describe('ICE disconnected grace period', () => {
+  function watched() {
+    const pc = Object.assign(new EventTarget(), { connectionState: 'connected' });
+    const lost = vi.fn(), steady = vi.fn();
+    const stop = watchConnection(pc as unknown as RTCPeerConnection, lost, steady);
+    return { pc, lost, steady, stop };
+  }
+  it('keeps the session when disconnected returns to connected in time', () => {
+    const { pc, lost, steady } = watched();
+    change(pc, 'disconnected'); expect(steady).toHaveBeenLastCalledWith(false);
+    vi.advanceTimersByTime(DISCONNECT_GRACE_MS - 1); expect(lost).not.toHaveBeenCalled();
+    change(pc, 'connected'); expect(steady).toHaveBeenLastCalledWith(true);
+    vi.advanceTimersByTime(DISCONNECT_GRACE_MS * 2);
+    expect(lost).not.toHaveBeenCalled(); expect(steady).toHaveBeenCalledTimes(2); expect(vi.getTimerCount()).toBe(0);
+  });
+  it('gives up after the grace period, which a repeated or checking state does not extend', () => {
+    const { pc, lost, steady } = watched();
+    change(pc, 'disconnected'); vi.advanceTimersByTime(DISCONNECT_GRACE_MS - 1);
+    change(pc, 'connecting'); change(pc, 'disconnected'); expect(lost).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(lost).toHaveBeenCalledOnce(); expect(steady.mock.calls).toEqual([[false]]);
+  });
+  it.each(['failed', 'closed'])('fails at once on %s, also during the grace period', state => {
+    const direct = watched(); change(direct.pc, state);
+    expect(direct.lost).toHaveBeenCalledOnce(); expect(direct.steady).not.toHaveBeenCalled();
+    const waiting = watched(); change(waiting.pc, 'disconnected'); change(waiting.pc, state);
+    expect(waiting.lost).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
+  });
+  it('clears its timer and listener on teardown', () => {
+    const { pc, lost, stop } = watched();
+    change(pc, 'disconnected'); stop();
+    expect(vi.getTimerCount()).toBe(0);
+    change(pc, 'failed'); vi.advanceTimersByTime(DISCONNECT_GRACE_MS);
+    expect(lost).not.toHaveBeenCalled();
+  });
+  async function live() {
+    const context = setup(); await join(context.socket); ice(context.socket); accept(context.socket); await flush();
+    services[0].ready(); await flush();
+    return { ...context, peer: Peer.instances[0], service: services[0] };
+  }
+  it('keeps the same service through a short interruption, flagged unsteady with input held', async () => {
+    const { states, peer, service } = await live();
+    const connected = states.at(-1)!; expect(connected.unsteady).toBeUndefined();
+    change(peer, 'disconnected');
+    expect(states.at(-1)).toEqual({ ...connected, unsteady: true }); expect(service.hold).toHaveBeenLastCalledWith(true);
+    await vi.advanceTimersByTimeAsync(DISCONNECT_GRACE_MS - 1);
+    change(peer, 'connected');
+    expect(states.at(-1)).toEqual(connected); expect(service.hold).toHaveBeenLastCalledWith(false);
+    await vi.advanceTimersByTimeAsync(DISCONNECT_GRACE_MS);
+    expect(service.close).not.toHaveBeenCalled(); expect(Socket.instances).toHaveLength(1);
+  });
+  it('replaces the session when the interruption outlasts the grace period', async () => {
+    const { states, peer, service } = await live();
+    change(peer, 'disconnected'); expect(service.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(DISCONNECT_GRACE_MS);
+    expect(service.close).toHaveBeenCalledOnce(); expect(states.at(-1)?.service).toBeUndefined();
+    expect(states.at(-1)?.error).toContain('not replayed');
+    await vi.advanceTimersByTimeAsync(500); expect(Socket.instances).toHaveLength(2);
+  });
+  it('leaves no grace timer behind when stopped while waiting', async () => {
+    const { connection, states, peer } = await live();
+    change(peer, 'disconnected'); connection.stop();
+    const count = states.length;
+    await vi.advanceTimersByTimeAsync(DISCONNECT_GRACE_MS * 2);
+    expect(states).toHaveLength(count); expect(Socket.instances).toHaveLength(1); expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('ICE gathering decision', () => {
+  const host = 'a=candidate:1 1 udp 2122260223 192.0.2.10 54321 typ host generation 0';
+  const reflexive = 'a=candidate:2 1 udp 1686052607 203.0.113.5 54321 typ srflx raddr 192.0.2.10 rport 54321';
+  const relay = 'a=candidate:3 1 udp 41885439 198.51.100.7 50000 typ relay raddr 203.0.113.5 rport 54321';
+  const sdp = (...lines: string[]) => ['v=0', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', ...lines, 'a=end-of-candidates', ''].join('\r\n');
+  function gathering(description?: string) {
+    return Object.assign(new EventTarget(), { connectionState: 'new', iceGatheringState: 'gathering', localDescription: description === undefined ? null : { type: 'offer', sdp: description } });
+  }
+  it('recognises usable candidates, and only relay ones when TURN is forced', () => {
+    expect(usableCandidates(undefined)).toBe(false);
+    expect(usableCandidates(sdp())).toBe(false);
+    expect(usableCandidates(sdp(host))).toBe(true);
+    expect(usableCandidates(sdp(host, reflexive), true)).toBe(false);
+    expect(usableCandidates(sdp(host, relay), true)).toBe(true);
+    expect(usableCandidates(sdp(host).replace(/\r\n/g, '\n'))).toBe(true);
+    // Not fooled by text elsewhere in the description.
+    expect(usableCandidates(sdp('a=ice-options:trickle typ relay'), true)).toBe(false);
+  });
+  it('resolves on completion without waiting for the timeout', async () => {
+    const pc = gathering(sdp());
+    const done = gatherIce(pc as unknown as RTCPeerConnection);
+    pc.iceGatheringState = 'complete'; pc.dispatchEvent(new Event('icegatheringstatechange'));
+    await done; expect(vi.getTimerCount()).toBe(0);
+  });
+  it('offers the candidates gathered so far when gathering does not complete', async () => {
+    const pc = gathering(sdp(host, reflexive));
+    const settled = vi.fn();
+    const done = gatherIce(pc as unknown as RTCPeerConnection).then(settled);
+    await vi.advanceTimersByTimeAsync(GATHER_TIMEOUT_MS - 1); expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1); await done; expect(settled).toHaveBeenCalledOnce();
+  });
+  it('rejects at the timeout when nothing usable was gathered', async () => {
+    for (const [description, relayOnly] of [[sdp(), false], [undefined, false], [sdp(host, reflexive), true]] as const) {
+      const rejected = expect(gatherIce(gathering(description) as unknown as RTCPeerConnection, relayOnly)).rejects.toThrow('ICE gathering timed out');
+      await vi.advanceTimersByTimeAsync(GATHER_TIMEOUT_MS); await rejected;
+    }
+    const relayed = gatherIce(gathering(sdp(relay)) as unknown as RTCPeerConnection, true);
+    await vi.advanceTimersByTimeAsync(GATHER_TIMEOUT_MS); await relayed;
+  });
+  it('still rejects when the peer closes while gathering', async () => {
+    const pc = gathering(sdp(host));
+    const rejected = expect(gatherIce(pc as unknown as RTCPeerConnection)).rejects.toThrow('Peer closed');
+    change(pc, 'failed'); await rejected; expect(vi.getTimerCount()).toBe(0);
   });
 });

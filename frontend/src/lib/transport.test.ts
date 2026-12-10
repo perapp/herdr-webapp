@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { disconnectedTransport, setApplicationTransport, transportEvents, transportRequest, transportSocket } from './transport';
+import { disconnectedTransport, setApplicationTransport, transportEvents, transportPaused, transportRequest, transportSocket } from './transport';
 
 afterEach(() => { setApplicationTransport(undefined); vi.unstubAllGlobals(); });
 
@@ -13,6 +13,14 @@ function nativeSpies() {
 }
 
 describe('application transport factories', () => {
+  it('is paused only while the configured transport says so', () => {
+    expect(transportPaused()).toBe(false);
+    let paused = true;
+    setApplicationTransport({ ...disconnectedTransport, paused: () => paused });
+    expect(transportPaused()).toBe(true);
+    paused = false; expect(transportPaused()).toBe(false);
+    setApplicationTransport(disconnectedTransport); expect(transportPaused()).toBe(false);
+  });
   it('preserves native arguments, instances and fetch promise without an adapter', () => {
     const native = nativeSpies();
     const input = new Request('https://example.test/api/session');

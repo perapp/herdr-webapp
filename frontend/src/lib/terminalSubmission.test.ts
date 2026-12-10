@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TerminalSubmission } from './terminalSubmission';
+import { TerminalSubmission, cancelableInsertions, insertedPaste } from './terminalSubmission';
 
 describe('terminal submit intent', () => {
   it('requires explicit Enter, not a text/composition flush, focus or redraw', () => {
@@ -54,5 +54,19 @@ describe('terminal submit intent', () => {
     expect(gate.allow('\r')).toBe(false);
     gate.markEnter({ isTrusted: true }); gate.clear();
     expect(gate.allow('\r')).toBe(false);
+  });
+  it('recognizes multi-line text a keyboard inserted itself as a paste, never a bare line ending', () => {
+    expect(insertedPaste({ isTrusted: true, data: 'first\nsecond' })).toBe('first\nsecond');
+    expect(insertedPaste({ isTrusted: true, data: 'one line\r\n' })).toBe('one line\r\n');
+    for (const data of ['one line', '\n', '\r\n', '\r', '', null, undefined]) {
+      expect(insertedPaste({ isTrusted: true, data })).toBeUndefined();
+    }
+    expect(insertedPaste({ isTrusted: false, data: 'first\nsecond' })).toBeUndefined();
+    // Sent through xterm's paste, it is exactly what the submission guard expects.
+    const gate = new TerminalSubmission();
+    gate.markPaste({ isTrusted: true, text: 'first\nsecond' });
+    expect(gate.allow('\x1b[200~first\rsecond\x1b[201~')).toBe(true);
+    expect(cancelableInsertions).toContain('insertText');
+    expect(cancelableInsertions).not.toContain('insertCompositionText');
   });
 });

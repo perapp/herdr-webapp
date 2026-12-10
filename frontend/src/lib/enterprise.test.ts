@@ -48,6 +48,8 @@ describe('enterprise sign-in helpers', () => {
     expect(mayAutoLogin(1000 + LOGIN_RETRY_MS, storage)).toBe(true);
     clearLoginAttempt(storage);
     expect(mayAutoLogin(1000 + LOGIN_RETRY_MS + 1, storage)).toBe(true);
+    // A browser without session storage. Newer Node provides the global itself.
+    vi.stubGlobal('sessionStorage', undefined);
     expect(mayAutoLogin(1, undefined)).toBe(false);
   });
   it('reads the session without trusting malformed responses', async () => {

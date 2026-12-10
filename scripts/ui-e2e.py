@@ -68,6 +68,7 @@ class Phone:
         self.cdp = self.context.new_cdp_session(self.page)
         self.errors = []
         self.resizes = []
+        self.inputs = []
         self.uploads = []
         self.page.on('pageerror', lambda error: self.errors.append(str(error)[:200]))
         self.page.on('websocket', self.socket)
@@ -82,6 +83,7 @@ class Phone:
     def socket(self, ws):
         if '/api/terminal' in ws.url:
             ws.on('framesent', lambda frame: self.resizes.append(frame) if isinstance(frame, str) and '"resize"' in frame else None)
+            ws.on('framesent', lambda frame: self.inputs.append(frame) if isinstance(frame, str) and '"type":"input"' in frame else None)
 
     def close(self):
         self.context.close()
@@ -502,6 +504,128 @@ def sharing(browser, url, root):
     context.close()
 
 
+def inserted_text_and_files(playwright, browser, url, root):
+    """Multi-line text a phone keyboard inserts by itself (its clipboard row,
+    dictation) arrives as typing, not as a paste event; and a file that is not
+    an image can be attached. Wait with the page: frames are only reported then."""
+    phone = Phone(playwright, browser, url, gpu=False)
+    page = phone.page
+    sent = lambda start: [json.loads(frame)['data'] for frame in phone.inputs[start:]]
+    shows = lambda *outputs: all(re.search(output, phone.rows()) for output in outputs)
+
+    def arrives(text, outputs, insert):
+        start = len(phone.inputs)
+        insert(text)
+        deadline = time.time() + 10
+        while not shows(*outputs) and time.time() < deadline:
+            page.wait_for_timeout(100)
+        page.wait_for_timeout(300)
+        return shows(*outputs) and sent(start) == [text.replace('\n', '\r')], sent(start)
+
+    # Chrome reports it as one insertion and would then drop the line breaks.
+    ok, frames = arrives('echo KB$((40+1))\necho KB$((40+2))\n', ('KB41', 'KB42'), page.keyboard.insert_text)
+    check('multi-line text inserted by the keyboard arrives once, with its line breaks', ok, frames)
+
+    # Firefox reports it as a composition, whose one flush used to be dropped whole.
+    def composed(text):
+        phone.cdp.send('Input.imeSetComposition', {'text': text, 'selectionStart': len(text), 'selectionEnd': len(text)})
+        phone.cdp.send('Input.insertText', {'text': text})
+    ok, frames = arrives('echo IME$((50+1))\necho IME$((50+2))\n', ('IME51', 'IME52'), composed)
+    check('multi-line text committed as a composition arrives once, with its line breaks', ok, frames)
+    start = len(phone.inputs)
+    composed('echo ONE$((70+1))')
+    page.keyboard.press('Enter')
+    check('an ordinary composition and typing after it are unaffected',
+          phone.run('echo AFTER$((80+1))', 'AFTER81') and shows('ONE71') and sent(start)[:2] == ['echo ONE$((70+1))', '\r'], sent(start))
+
+    # Any file: staged under a safe form of its own name, its path inserted, not sent.
+    notes = root / 'Meeting notes (v2).txt'
+    notes.write_text('attached text\n')
+    phone.keyboard(True)
+    page.wait_for_selector(f'{VIS} .attach-image')
+    check('the file chooser is not limited to images', page.get_attribute(f'{VIS} .image-picker', 'accept') is None)
+    with page.expect_file_chooser() as chooser:
+        page.click(f'{VIS} .attach-image')
+    start = len(phone.inputs)
+    chooser.value.set_files(str(notes))
+    page.wait_for_function(f"[...document.querySelectorAll('{VIS} .attachment-status')].some(e => e.textContent.startsWith('File reference inserted'))", timeout=10000)
+    page.wait_for_timeout(300)
+    # The path wraps on a phone-width terminal: read it across the rows.
+    quoted = re.search(r'"(/[^"]*)"', phone.rows().replace('\n', ''))
+    staged = Path(quoted.group(1) if quoted else '/nonexistent')
+    check('a text file is staged under its own name with its content, and its quoted path inserted',
+          phone.uploads == [200] and staged.name == 'Meeting_notes__v2_.txt' and staged.is_file() and staged.read_text() == 'attached text\n',
+          (phone.uploads, staged.name))
+    check('attaching submits nothing', sent(start) == [f' "{staged}" '], sent(start))
+    page.keyboard.press('Control+C')
+    check('no page errors with inserted text and files', not phone.errors, phone.errors[:3])
+    phone.close()
+
+
+def held_keys_and_hidden_panes(playwright, browser, url):
+    """Last: it adds a pane to the shared disposable Core. Socket frames are
+    only reported while Playwright runs, so wait with the page, not time.sleep."""
+    phone = Phone(playwright, browser, url, gpu=False)
+    page = phone.page
+    focused = "document.activeElement?.classList.contains('xterm-helper-textarea') === true"
+    ups = lambda: sum(frame.count('\\u001b[A') for frame in phone.inputs)
+    # A held arrow key repeats without focusing the terminal on each repeat.
+    phone.keyboard(True)
+    page.wait_for_selector(f'{VIS} .terminal-keys')
+    box = page.locator(f'{VIS} .terminal-keys [aria-label="Arrow up"]').bounding_box()
+    phone.js('document.activeElement?.blur()')  # The keyboard dismissed while the keys stay.
+    start = ups()
+    phone.touch('touchStart', box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.wait_for_timeout(1200)
+    repeats = ups() - start
+    check('a held arrow key repeats', repeats >= 4, repeats)
+    check('repeats do not focus the terminal or reopen the keyboard', not phone.js(focused))
+    # The key row leaves while the key is still held: no pointer event ends the hold.
+    phone.keyboard(False)
+    check('the key row is gone under the held key', page.locator(f'{VIS} .terminal-keys').count() == 0)
+    stopped = ups()
+    page.wait_for_timeout(600)
+    check('the repeat stops when the key row is removed', ups() == stopped, ups() - stopped)
+    phone.cdp.send('Input.dispatchTouchEvent', {'type': 'touchCancel', 'touchPoints': []})  # No tap on what lies beneath now.
+    page.wait_for_timeout(200)
+    check('nothing is sent or focused after the row is gone', ups() == stopped and not phone.js(focused))
+
+    # A pane kept mounted but hidden neither keeps focus nor accepts typing.
+    page.click(f'{VIS} .terminal-host')
+    check('tapping the terminal focuses it', phone.js(focused))
+    phone.run('echo first$((40+2))', r'first42')
+    page.click('[aria-label="Toggle navigation"]')
+    page.wait_for_selector('.navigation-drawer[open]')
+    page.locator('.navigation-drawer [aria-label^="New pane in"]').first.click()
+    page.wait_for_function("document.querySelectorAll('.kept-pane').length === 2 && document.querySelectorAll('.kept-pane[hidden] .xterm-helper-textarea').length === 1", timeout=15000)
+    page.wait_for_function("!document.querySelector('.navigation-drawer[open]')")
+    page.wait_for_function(f"document.querySelector('{VIS} .terminal-detail') === null && document.querySelector('{VIS} .xterm')", timeout=20000)
+    check('the hidden pane does not keep focus', phone.js("!document.querySelector('.kept-pane[hidden]').contains(document.activeElement)"))
+    check('the pane shown instead is not focused', not phone.js(focused))
+    # Browsers differ on blurring a hidden textarea: deliver keys to it regardless.
+    sent = len(phone.inputs)
+    phone.js("""(() => { const hidden = document.querySelector('.kept-pane[hidden] .xterm-helper-textarea');
+      for (const type of ['keydown', 'keypress', 'keyup']) hidden.dispatchEvent(new KeyboardEvent(type, { key: ' ', code: 'Space', keyCode: 32, charCode: type === 'keypress' ? 32 : 0, which: 32, bubbles: true, cancelable: true }));
+      hidden.value = ' '; hidden.dispatchEvent(new InputEvent('input', { data: ' ', inputType: 'insertText', bubbles: true })); })()""")
+    page.wait_for_timeout(400)
+    check('keys delivered to a hidden pane are not sent', len(phone.inputs) == sent, phone.inputs[sent:][:2])
+    # The same keys do reach the pane on screen: the refusal is about visibility.
+    phone.js(f"""(() => {{ const shown = document.querySelector('{VIS} .xterm-helper-textarea');
+      for (const type of ['keydown', 'keypress', 'keyup']) shown.dispatchEvent(new KeyboardEvent(type, {{ key: ' ', code: 'Space', keyCode: 32, charCode: type === 'keypress' ? 32 : 0, which: 32, bubbles: true, cancelable: true }})); }})()""")
+    page.wait_for_timeout(400)
+    check('the same keys reach the visible pane', len(phone.inputs) > sent)
+    page.click(f'{VIS} .terminal-host')
+    check('the new pane accepts typing after a tap', phone.run('echo second$((50+5))', r'second55'))
+    page.click('[aria-label="Previous pane"]')
+    page.wait_for_function(f"/first42/.test(document.querySelector('{VIS} .xterm-rows')?.textContent || '')", timeout=10000)
+    check('returning to a pane does not focus it', not phone.js(focused))
+    check('the hidden pane received none of the other pane\'s typing', 'second55' not in phone.rows())
+    page.click(f'{VIS} .terminal-host')
+    check('the first pane accepts typing again after a tap', phone.run('echo third$((60+6))', r'third66'))
+    check('no page errors (held keys and hidden panes)', not phone.errors, phone.errors[:2])
+    phone.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=PROJECT / 'target/release/herdr-webapp')
@@ -531,6 +655,8 @@ def main():
                     selection_attach_and_settings(playwright, browser, url, image)
                     desktop(browser, url)
                     sharing(browser, url, root)
+                    inserted_text_and_files(playwright, browser, url, root)
+                    held_keys_and_hidden_panes(playwright, browser, url)
                 finally:
                     browser.close()
         finally:

@@ -7,7 +7,10 @@ import type { BuildInfo } from './versions';
 import { denialMessage, isEnterpriseDenial } from './enterprise';
 import type { EnterpriseDenial } from './enterprise';
 
-export interface ConnectionState { status: string; service?: PeerService; version?: string; build?: BuildInfo; route?: string; error?: string; /** Enterprise refusal: reconnecting cannot help until the user acts. */ denial?: EnterpriseDenial }
+export interface ConnectionState { status: string; service?: PeerService; version?: string; build?: BuildInfo; route?: string; error?: string; /** The link is interrupted but may recover in place: same service, input paused. */ unsteady?: boolean; /** Enterprise refusal: reconnecting cannot help until the user acts. */ denial?: EnterpriseDenial }
+/** How long an ICE `disconnected` may last before the session is replaced. */
+export const DISCONNECT_GRACE_MS = 5_000;
+export const GATHER_TIMEOUT_MS = 15_000;
 export interface PeerTarget { computer?: Computer; pairing?: Pairing }
 /** A reconnect creates a new signaling session, PC, service and all channel epochs. */
 export class PeerConnection {
@@ -28,15 +31,21 @@ export class PeerConnection {
     let pc: RTCPeerConnection | undefined;
     let service: PeerService | undefined;
     let ended = false;
+    let busy = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let renewal: ReturnType<typeof setTimeout> | undefined;
     let iceExpiresAt: number | undefined;
-    const dispose = () => { ended = true; clearTimeout(deadline); clearTimeout(renewal); service?.close(); pc?.close(); socket?.close(); };
+    let unwatch: (() => void) | undefined;
+    const dispose = () => { ended = true; clearTimeout(deadline); clearTimeout(renewal); unwatch?.(); service?.close(); pc?.close(); socket?.close(); };
     this.cleanup = dispose;
     const fail = () => {
       if (!current() || ended) return;
       dispose(); this.epoch++;
-      this.update({ status: 'Connection interrupted', error: 'Reconnecting automatically. Input and pending operations are not replayed. If access was rotated, use the computer’s new private link.' });
+      // A refusal the computer explained: retrying is still right (a place may
+      // free up), but "interrupted" would send the user looking at their network.
+      this.update(busy
+        ? { status: 'Computer busy', error: 'This computer is already serving its maximum of four browsers. Close Herdr in another browser or tab; this one keeps trying.' }
+        : { status: 'Connection interrupted', error: 'Reconnecting automatically. Input and pending operations are not replayed. If access was rotated, use the computer’s new private link.' });
       const delay = Math.min(15_000, 500 * 2 ** Math.min(this.attempts++, 5)) + Math.random() * 250;
       this.retry = setTimeout(() => { if (!this.stopped) void this.connect(); }, delay);
     };
@@ -76,7 +85,15 @@ export class PeerConnection {
         if (!accepted || !ice || offered) return;
         offered = true;
         pc = new RTCPeerConnection({ iceServers: ice, iceTransportPolicy: this.forceTurn ? 'relay' : 'all' });
-        pc.addEventListener('connectionstatechange', () => { if (pc && ['failed', 'disconnected', 'closed'].includes(pc.connectionState)) fail(); });
+        // The latest Connected state, republished as the link wavers and recovers.
+        let connected: ConnectionState | undefined;
+        let unsteady = false;
+        const publish = (state: ConnectionState) => { connected = state; this.update(unsteady ? { ...state, unsteady } : state); };
+        unwatch = watchConnection(pc, fail, steady => {
+          if (!current() || ended) return;
+          unsteady = !steady; service?.hold(unsteady);
+          if (connected) publish(connected);
+        });
         const control = pc.createDataChannel('herdr-control-v1', { ordered: true });
         service = new PeerService(pc, control, sessionId, () => { void (async () => {
           guard();
@@ -89,7 +106,7 @@ export class PeerConnection {
             this.target = { computer: saved }; // Drop the pairing capability after authenticated control ready.
           }
           this.attempts = 0; clearTimeout(deadline);
-          this.update({ status: 'Connected', service, version: connectorVersion, build: connectorBuild, route: this.forceTurn ? 'TURN requested' : 'Peer connection' });
+          publish({ status: 'Connected', service, version: connectorVersion, build: connectorBuild, route: this.forceTurn ? 'TURN requested' : 'Peer connection' });
           if (this.probe) return; // The status check will close its own short-lived session.
           // A fresh authenticated epoch renews expiring TURN credentials. Never replay input.
           if (iceExpiresAt) {
@@ -107,13 +124,13 @@ export class PeerConnection {
               route = local?.candidateType === 'relay' || remote?.candidateType === 'relay' ? 'Relayed (TURN)' : 'Direct';
             }
           });
-          this.update({ status: 'Connected', service, version: connectorVersion, build: connectorBuild, route });
+          publish({ status: 'Connected', service, version: connectorVersion, build: connectorBuild, route });
           // Direct sessions do not need TURN credentials or periodic interruption.
           // TURN refresh deliberately reconnects; in-place ICE renegotiation is not implemented.
           if (route === 'Direct') clearTimeout(renewal);
         })().catch(fail); }, fail);
         await pc.setLocalDescription(await pc.createOffer()); guard();
-        await gatherIce(pc); guard();
+        await gatherIce(pc, this.forceTurn); guard();
         if (!pc.localDescription?.sdp) throw new Error('Missing local description');
         await signed({ kind: 'offer', sdp: pc.localDescription.sdp });
       };
@@ -161,7 +178,8 @@ export class PeerConnection {
           // The relay refused or ended authorization. Retrying silently would loop.
           dispose(); this.epoch++; this.stopped = true;
           this.update({ ...denialMessage(msg.code), denial: msg.code });
-        } else if (msg.type === 'ended' || msg.type === 'error') throw new Error('Signaling session ended');
+        } else if (msg.type === 'error' && msg.code === 'computer-busy') busy = true; // `ended` follows
+        else if (msg.type === 'ended' || msg.type === 'error') throw new Error('Signaling session ended');
         else throw new Error('Unknown relay message');
       };
       let queue = Promise.resolve();
@@ -175,13 +193,44 @@ export class PeerConnection {
     } catch { fail(); }
   }
 }
-export function gatherIce(pc: RTCPeerConnection): Promise<void> {
+/** `disconnected` is ICE's recoverable state and often returns to `connected`
+ * within seconds on a phone changing networks. Replacing the session then
+ * clears every terminal, so wait briefly; `failed` and `closed` are final.
+ * `steady` reports the wait starting (false) and ending in recovery (true).
+ */
+export function watchConnection(pc: RTCPeerConnection, lost: () => void, steady: (steady: boolean) => void, grace = DISCONNECT_GRACE_MS): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settle = () => { clearTimeout(timer); timer = undefined; };
+  const changed = () => {
+    const state = pc.connectionState;
+    if (state === 'failed' || state === 'closed') { settle(); lost(); }
+    // A repeated `disconnected` does not extend the wait.
+    else if (state === 'disconnected') { if (!timer) { steady(false); timer = setTimeout(() => { timer = undefined; lost(); }, grace); } }
+    else if (state === 'connected' && timer) { settle(); steady(true); }
+  };
+  pc.addEventListener('connectionstatechange', changed);
+  return () => { settle(); pc.removeEventListener('connectionstatechange', changed); };
+}
+/** Whether an offer with this SDP can connect: any gathered candidate, or a
+ * relay candidate when only TURN is allowed.
+ */
+export function usableCandidates(sdp: string | undefined, relayOnly = false): boolean {
+  return (sdp || '').split(/\r?\n/).some(line => /^a=candidate:/.test(line) && (!relayOnly || /\styp relay(\s|$)/.test(line)));
+}
+/** Wait for complete gathering so the single offer carries every candidate.
+ * One unreachable STUN/TURN endpoint can keep gathering open: at the timeout,
+ * offer what was gathered instead of failing every attempt.
+ */
+export function gatherIce(pc: RTCPeerConnection, relayOnly = false): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve, reject) => {
     const done = () => { clearTimeout(timer); pc.removeEventListener('icegatheringstatechange', changed); pc.removeEventListener('connectionstatechange', closed); };
     const changed = () => { if (pc.iceGatheringState === 'complete') { done(); resolve(); } };
     const closed = () => { if (pc.connectionState === 'closed' || pc.connectionState === 'failed') { done(); reject(new Error('Peer closed')); } };
-    const timer = setTimeout(() => { done(); reject(new Error('ICE gathering timed out')); }, 15_000);
+    const timer = setTimeout(() => {
+      done();
+      if (usableCandidates(pc.localDescription?.sdp, relayOnly)) resolve(); else reject(new Error('ICE gathering timed out'));
+    }, GATHER_TIMEOUT_MS);
     pc.addEventListener('icegatheringstatechange', changed); pc.addEventListener('connectionstatechange', closed); changed();
   });
 }

@@ -20,6 +20,8 @@ export interface ApplicationTransport {
   request(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   events(path: string): EventSourceLike;
   socket(url: string | URL): SocketLike;
+  /** The link is briefly unreachable but not given up on: typing is refused, not buffered. */
+  paused?(): boolean;
 }
 export const disconnectedTransport: ApplicationTransport = {
   request: () => Promise.reject(new Error('Computer disconnected')),
@@ -35,6 +37,10 @@ export function setApplicationTransport(transport: ApplicationTransport | undefi
 }
 /** False only while a relay computer is unreachable; direct LAN access is always live. */
 export function transportLive(): boolean { return active !== disconnectedTransport; }
+/** True while a relay link is interrupted but may still recover in place. Keys
+ * typed then would sit in the data channel and arrive late, or never.
+ */
+export function transportPaused(): boolean { return active?.paused?.() ?? false; }
 /** A workspace kept on screen across a reconnect resumes on the replacement transport. */
 export function onTransportChange(listener: () => void): () => void {
   listeners.add(listener);

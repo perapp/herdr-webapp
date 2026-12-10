@@ -328,7 +328,7 @@
   <App
     onConnections={showConnections}
     {serverMode}
-    reconnecting={!connectionState.service}
+    reconnecting={!connectionState.service || !!connectionState.unsteady}
     peerBuild={peerIdentity.build}
     peerMode={true}
     peerVersion={peerIdentity.version}

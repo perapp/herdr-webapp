@@ -222,7 +222,11 @@
     if (selectPane(view, document, space, item, pane.id)) closeNavigation();
   }
   async function topologySaved(result: unknown) {
-    await refresh(); selectCreated(view, result);
+    // The change is already made. A failed reload must not look like a failed
+    // change and invite a second one: the event stream delivers the layout, and
+    // refresh() has presented its own error (or signed out on 401).
+    try { await refresh(); } catch { /* Presented by refresh(). */ }
+    selectCreated(view, result);
   }
   /** The pane a new tab or pane starts beside: this browser's focused pane in
    * the target tab, or in the tab it last showed for the target space. */

@@ -58,6 +58,11 @@ preferences disable momentum.
   **Paste** inserts clipboard text without pressing Enter; it is offered only
   where the browser can read the clipboard (HTTPS or localhost, not the plain
   HTTP LAN URL).
+- Text with line breaks pasted from the keyboard itself (its clipboard row, or
+  dictation) is sent as a paste, like the browser's own Paste: bracketed where
+  the program asks for that, so Pi keeps the lines as one draft and nothing is
+  submitted. In a plain shell each line break still runs a command, as with any
+  paste. A lone Enter is unaffected.
 - A round **↓** button appears while scrolled up in history and returns to the
   latest output.
 - **Swipe the top bar** left/right for the next/previous pane of the workspace
@@ -124,15 +129,23 @@ If a `herdr-core/config.toml` file exists, set `HC_SOCKET` explicitly when start
 Pi; the publisher deliberately does not parse TOML configuration. Without that
 file, standard Linux/macOS socket discovery works without `HC_SOCKET`.
 
-## Attach an image to a Pi prompt
+## Attach a file or image to a Pi prompt
 
 Open the keyboard accessory panel with the top-right keyboard button, then use
-**Attach image** on its second row. Choose a PNG, JPEG, GIF or WebP image up to
-8 MiB. The key-sized paperclip sits at the right of the second row and inserts
-its path automatically after upload. Add your message and send it;
-insertion never presses Enter or opens the keyboard automatically. This follows Pi's clipboard-image
-pattern: stage a file and paste its path; Pi can read it with its file tool.
-It is not a direct model-image attachment or a terminal image preview.
+**Attach file** on its second row. Choose any file up to 8 MiB: a photo, a text
+file, a PDF, a log. The key-sized paperclip sits at the right of the second row
+and inserts the file's path automatically after upload. Add your message and
+send it; insertion never presses Enter or opens the keyboard automatically. This
+follows Pi's clipboard-image pattern: stage a file and paste its path; Pi can
+read it with its file tool. It is not a direct model attachment or a terminal
+preview.
+
+The file is stored beside that terminal on its computer and removed with it.
+PNG, JPEG, GIF and WebP images are checked and named by their format. Any other
+file keeps a safe form of its own name (letters, digits, `.`, `-` and `_`;
+everything else becomes `_`), so its extension still says what it is. Through a
+relay, a computer running an older Herdr web app accepts images only; update it
+to attach other files.
 
 Uploads use core's native `terminal.put` on the selected terminal's machine,
 including configured remote machines; unsupported peers fail explicitly without

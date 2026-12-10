@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FramedChannel, decodeFrame, encodeFrame, FRAME_HEADER_BYTES, MAX_FRAME_BYTES } from './peerFrames';
-import { PeerService } from './peerService';
+import { PeerService, UPLOAD_STALLED } from './peerService';
+import { MAX_BUFFERED_BYTES, SEND_STALL_MS } from './peerFrames';
 
 // Both endpoints use the real framing codec, not unframed JSON shortcuts.
 class Channel extends EventTarget {
@@ -96,6 +97,12 @@ describe('PeerService session and control requests', () => {
     await expect(service.request('/api/session')).rejects.toThrow('disconnected');
   });
 
+  it('reports a held link as paused without closing anything', async () => {
+    const { service, lost, activate } = setup(); await activate();
+    expect(service.paused()).toBe(false);
+    service.hold(true); expect(service.paused()).toBe(true); expect(lost).not.toHaveBeenCalled();
+    service.hold(false); expect(service.paused()).toBe(false);
+  });
   it('expires an unanswered hello', async () => {
     vi.useFakeTimers(); const { control, ready, lost, pc } = setup(); control.local.open();
     await vi.advanceTimersByTimeAsync(20_000);
@@ -290,6 +297,26 @@ describe('PeerService uploads', () => {
     expect(channels.every(c => c.local.readyState === 'closed')).toBe(true);
   });
 
+  it('reports a stalled upload readably instead of as an abort, and rides out slow draining', async () => {
+    vi.useFakeTimers();
+    const { service, channels, activate } = setup(); await activate();
+    const pending = service.request('/api/attachments?terminal=t1', { method: 'POST', body: new Uint8Array(100_000) });
+    const failure = pending.catch((error: Error) => error);
+    const endpoint = channels[0];
+    // A full browser buffer: the chunks wait for space.
+    endpoint.local.bufferedAmount = MAX_BUFFERED_BYTES; endpoint.local.open();
+    await vi.advanceTimersByTimeAsync(SEND_STALL_MS - 1); endpoint.local.bufferedAmount -= 20_000;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(endpoint.local.readyState).toBe('open');
+    await vi.advanceTimersByTimeAsync(SEND_STALL_MS);
+    const error = await failure;
+    expect(error).toMatchObject({ name: 'Error', message: UPLOAD_STALLED });
+    expect(UPLOAD_STALLED).toContain('attach the file again');
+    expect(endpoint.local.readyState).toBe('closed');
+    // Only this upload ended: the session is still usable.
+    expect(() => service.events('/api/events')).not.toThrow();
+  });
+
   it('checks declared and actual upload sizes before sending content', async () => {
     const { service, channels, activate } = setup(); await activate();
     await expect(service.request('/api/attachments', { method: 'POST', headers: { 'Content-Length': String(8 * 1024 * 1024 + 1) }, body: 'x' })).rejects.toThrow('8 MiB');
@@ -300,6 +327,14 @@ describe('PeerService uploads', () => {
       const channel = channels[channels.length - 1]; channel.local.open(); await rejected;
       expect(channel.local.frames).toHaveLength(0); expect(channel.local.readyState).toBe('closed');
     }
+  });
+
+  it('names an uploaded file only when the request does', async () => {
+    const { service, channels, activate } = setup(); await activate();
+    void service.request('/api/attachments?terminal=t1&name=my+notes.txt', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: 'hello' }).catch(() => {});
+    const endpoint = channels[0]; endpoint.local.open();
+    await vi.waitFor(() => expect(endpoint.messages).toHaveLength(2));
+    expect(jsonMessages(endpoint)).toEqual([{ type: 'upload', terminal: 't1', size: 5, contentType: 'application/octet-stream', name: 'my notes.txt' }]);
   });
 
   it('sends upload metadata and binary chunks, then decodes its result', async () => {

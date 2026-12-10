@@ -1,4 +1,4 @@
-import { FramedChannel } from './peerFrames';
+import { FramedChannel, SEND_STALLED, SEND_STALL_MS } from './peerFrames';
 import type { ApplicationTransport, EventSourceLike, SocketLike } from './transport';
 
 function base64(bytes: Uint8Array): string {
@@ -55,6 +55,7 @@ class PeerSocket implements SocketLike {
     this.onclose?.(new CloseEvent('close', { code: 1006, reason: 'Peer channel closed' }));
   }
 }
+export const UPLOAD_STALLED = `The upload stalled: nothing reached your computer for ${SEND_STALL_MS / 1000} seconds. Check your connection, then attach the file again.`;
 interface Pending { resolve: (response: Response) => void; reject: (error: Error) => void; cleanup: () => void }
 /** One service instance is one authenticated session; disposing invalidates every operation. */
 export class PeerService implements ApplicationTransport {
@@ -66,6 +67,10 @@ export class PeerService implements ApplicationTransport {
   private uploads = new Set<() => void>();
   private live = false;
   private stopped = false;
+  private held = false;
+  /** Set while ICE is `disconnected`: channels stay open, intentional input is refused. */
+  hold(held: boolean): void { this.held = held; }
+  paused(): boolean { return this.held; }
   constructor(private pc: RTCPeerConnection, channel: RTCDataChannel, sessionId: string, onready: () => void, private onlost: () => void) {
     this.control = new FramedChannel(channel);
     const timer = setTimeout(() => this.close(), 20_000);
@@ -153,7 +158,9 @@ export class PeerService implements ApplicationTransport {
       const timer = setTimeout(() => fail(new Error('Upload timed out')), 60_000);
       this.uploads.add(cancel); request.signal.addEventListener('abort', cancel, { once: true });
       if (request.signal.aborted) { cancel(); return; }
-      wire.onerror = cancel; channel.addEventListener('close', cancel);
+      // Not an abort: the pane shows this, and the user can act on it.
+      const lost = () => { if (wire.failure?.message === SEND_STALLED) fail(new Error(UPLOAD_STALLED)); else cancel(); };
+      wire.onerror = lost; channel.addEventListener('close', lost);
       wire.onmessage = data => {
         try {
           if (typeof data !== 'string') throw new Error('Invalid upload response');
@@ -165,7 +172,10 @@ export class PeerService implements ApplicationTransport {
         const bytes = new Uint8Array(await request.arrayBuffer()); this.assertLive();
         if (done) return;
         if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error('Upload must be between 1 byte and 8 MiB');
-        await wire.send(JSON.stringify({ type: 'upload', terminal: url.searchParams.get('terminal'), size: bytes.length, contentType: request.headers.get('Content-Type') || 'application/octet-stream' }));
+        // A name is sent only for files other than images: a computer that
+        // predates those refuses the unknown field, and still takes images.
+        const name = url.searchParams.get('name');
+        await wire.send(JSON.stringify({ type: 'upload', terminal: url.searchParams.get('terminal'), size: bytes.length, contentType: request.headers.get('Content-Type') || 'application/octet-stream', ...(name ? { name } : {}) }));
         for (let offset = 0; offset < bytes.length; offset += 16 * 1024) { if (done) return; await wire.send(bytes.subarray(offset, offset + 16 * 1024)); }
       })().catch(error => fail(error instanceof Error ? error : new Error('Upload failed'))); });
     });
