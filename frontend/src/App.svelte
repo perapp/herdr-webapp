@@ -80,7 +80,7 @@
   }
   function shareCurrent() {
     if (!selected || !tab || !activePane) return;
-    sharePane(activePane, selected.document.on, paneTitle(activePane, selected.document.on, snapshot.terminals, Math.max(0, visiblePanes(tab.root).findIndex(pane => pane.id === activePane.id))));
+    sharePane(activePane, selected.document.on, activePaneTitle);
   }
   let computerDetails = $state<{ on: string | null; name: string }>();
   let computerTrigger: HTMLButtonElement | undefined;
@@ -115,6 +115,9 @@
   const tabKey = $derived(selected && tab ? viewKey(selected.document.on, selected.space.id, tab.id) : '');
   const activePane = $derived(tab ? resolvePane(tab.root, view.focused[tabKey] || '', view.stacks, selected?.document.on ?? null) : undefined);
   const focused = $derived(activePane?.id || '');
+  const activePaneTitle = $derived(selected && tab && activePane
+    ? paneTitle(activePane, selected.document.on, snapshot.terminals, visiblePanes(tab.root).indexOf(activePane))
+    : '');
   const activeTerminal = $derived(snapshot.terminals.find(terminal => terminalAddress(terminal) === (selected && typeof activePane?.content?.terminal === 'string' ? qualify(activePane.content.terminal, selected.document.on) : '')));
   // Same program glyphs as the agents list and pane headers, from the shipped catalog.
   const paneTerminal = (pane: LayoutNode, on: string | null) => typeof pane.content?.terminal === 'string'
@@ -482,10 +485,10 @@
         class="mobile-location"
         use:swipe={swipePane}
         use:longPress={currentMenu}
-        title={selected ? `${selected.machine} / ${selected.name} / ${readable(tab?.name, 'Workspace')} / ${activePane ? paneTitle(activePane, selected.document.on, snapshot.terminals) : ''}` : 'Herdr'}>
+        title={selected ? `${selected.machine} / ${selected.name} / ${readable(tab?.name, 'Workspace')} / ${activePaneTitle}` : 'Herdr'}>
           <ProgramIcon program={terminalProgram(activeTerminal)} />
           <AgentIndicator status={agentStatus(activeTerminal)} showIdle={false} />
-          {selected ? selected.name : 'Herdr'}{#if tab}<span class="location-divider">/</span>{readable(tab.name, 'Tab')}{/if}
+          <span class="pane-name">{activePaneTitle || selected?.name || 'Herdr'}</span>
           {#if position}<span
             class="pane-position"
             aria-label={`Pane ${position.index} of ${position.count}`}>{position.index}/{position.count}</span>{/if}
@@ -717,7 +720,7 @@
                             class:selected={spaceKey === key && tab?.id === item.id && focused === pane.id}
                             aria-current={spaceKey === key && tab?.id === item.id && focused === pane.id ? 'page' : undefined}
                             use:longPress={() => paneMenu(document, space, item, pane, paneTitle(pane, document.on, snapshot.terminals, n))}
-                            onclick={() => choosePane(document, space, item, pane)}><span class="pane-number">{n + 1}</span><ProgramIcon program={terminalProgram(paneTerminal(pane, document.on))} /><span>{paneTitle(pane, document.on, snapshot.terminals, n)}</span></button>
+                            onclick={() => choosePane(document, space, item, pane)}><span class="pane-number">{n + 1}</span><ProgramIcon program={terminalProgram(paneTerminal(pane, document.on))} /><span class="pane-name">{paneTitle(pane, document.on, snapshot.terminals, n)}</span></button>
                         {:else}<span class="rail-empty">No visible panes</span>{/each}
                         <!-- After the pane rows, so tests and styles can keep counting them as siblings. -->
                         {#each visiblePanes(item.root) as pane, n (pane.id || n)}

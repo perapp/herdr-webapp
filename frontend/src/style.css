@@ -630,9 +630,6 @@ aside {
   overflow:hidden;
   text-overflow:ellipsis;
 }
-.location-divider {
-  color:var(--muted);
-}
 .mobile .workspace {
   grid-column:1;
   grid-row:2;

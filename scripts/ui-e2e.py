@@ -278,6 +278,9 @@ def selection_attach_and_settings(playwright, browser, url, image):
     page.click('[aria-label="Toggle navigation"]')
     page.wait_for_selector('.navigation-drawer[open]')
     time.sleep(0.5)
+    pane_name = page.locator('.navigation-drawer .pane-link[aria-current="page"] .pane-name').inner_text()
+    check('the phone header matches the selected pane in the drawer',
+          pane_name and page.locator('.mobile-location .pane-name').inner_text() == pane_name)
     more = page.locator('.navigation-drawer .tree-more')
     check('workspace, tab and selected pane rows each show a menu button', more.count() == 3, more.count())
     page.locator('.navigation-drawer .pane-more').click()
